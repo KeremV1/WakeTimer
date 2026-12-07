@@ -3,7 +3,7 @@
 WakeTimer is a lightweight Windows app that keeps your PC awake for a selected duration. Choose a preset or enter a custom time. You can control the timer from the app or its system tray menu. WakeTimer supports English and Turkish.
 
 <p align="center">
-  <img src="docs/media/waketimer.jpg" alt="WakeTimer on Windows with a 15-minute preset selected and timer controls visible" width="556">
+  <img src="docs/media/waketimer.png" alt="WakeTimer on Windows with a 15-minute preset selected and timer controls visible" width="552">
 </p>
 
 ## Download
