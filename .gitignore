@@ -1,0 +1,9 @@
+/target/
+/msi-build-*/
+*.res
+*.exe
+*.msi
+*.pdb
+*.log
+Thumbs.db
+Desktop.ini
