@@ -6,22 +6,6 @@ WakeTimer is an ultra-lightweight native Windows utility (~332 KB single `.exe`,
   <img src="docs/media/waketimer.png" alt="WakeTimer 2.0 showing the compact Fluent main window, floating always-on-top Mini Pill, and custom system tray flyout" width="700">
 </p>
 
-<details>
-<summary><strong>🇹🇷 Türkçe Açıklama</strong></summary>
-
-<br>
-
-**WakeTimer**, bilgisayarınızın ve ekranınızın seçtiğiniz süre boyunca (veya süresiz olarak) uykuya geçmesini ve kilitlenmesini engelleyen, Rust ve saf Win32/DWM ile yazılmış ultra hafif (~332 KB tek `.exe`) bir Windows sistem aracıdır.
-
-- **İki Güç Modu:** **Ekran + Sistem Açık** (sunum, okuma, izleme ve çevrimiçi kalma için ekran kararmasını da engeller) veya **Sadece Uyku Engeli** (arka plan indirme/derleme işlemleri sırasında ekranın kapanmasına izin verir).
-- **Üç Görünüm Modu:** Kompakt **Fluent Ana Pencere**, ekran köşesinde her zaman üstte yüzen sürüklenebilir **Mini Hap (Always-on-Top)** ve görev çubuğu üzerinde açılan **Özel Tepsi Flyout Kartı**.
-- **Hızlı Süre Kontrolü:** `15 dk`, `30 dk`, `1 sa`, `2 sa`, `∞ Süresiz` çipleri, `−15 / +15` adımlayıcıları, tahmini bitiş saati gösterimi ve saat/halka üzerinde **fare tekerleği** ile hassas süre ayarı.
-- **Yerel Deneyim:** Koyu / Açık / Sistem teması, otomatik Türkçe/İngilizce dil algılama, süre bitiminde isteğe bağlı tepsi bildirimi ve uyarı sesi, Windows açılışında otomatik başlatma seçeneği.
-
-En güncel kurulumsuz `WakeTimer.exe` ve kullanıcı bazlı `WakeTimer-Setup.msi` dosyalarını [GitHub Releases](https://github.com/KeremV1/WakeTimer/releases/latest) sayfasından indirebilirsiniz.
-
-</details>
-
 ## Features
 
 - **Zero-bloat native architecture:** Built directly on Win32, DWM, and double-buffered vector GDI+ via `windows-sys`—instant startup, ~332 KB standalone binary, and negligible memory/CPU usage.
