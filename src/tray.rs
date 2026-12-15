@@ -1,52 +1,73 @@
-use crate::prefs::Language;
+use crate::{
+    canvas::{TrayVisual, create_tray_icon},
+    prefs::{Language, WakeMode},
+};
 use std::{cell::Cell, mem::zeroed, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
-use windows_sys::core::{PCWSTR, w};
+use windows_sys::core::w;
 
 pub const CALLBACK: u32 = WM_APP + 5;
 pub const ICON_ID: u32 = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
-const LABEL: usize = 1;
-const WINDOW: usize = 2;
-const PAUSE: usize = 3;
-const STOP: usize = 4;
-const EXIT: usize = 5;
+const NIIF_INFO_FLAG: u32 = 0x0000_0001;
+const NIIF_NOSOUND_FLAG: u32 = 0x0000_0010;
 
-pub enum Action {
-    Open,
-    Hide,
-    Pause,
-    Stop,
-    Exit,
+pub enum TrayEvent {
+    ToggleFlyout(POINT),
+    OpenMain,
 }
 
 pub struct Tray {
     pub taskbar_created: u32,
-    icon: HICON,
+    icon_idle: Cell<HICON>,
+    icon_running: Cell<HICON>,
+    icon_paused: Cell<HICON>,
+    current_visual: Cell<TrayVisual>,
     registered: Cell<bool>,
-    menu: Cell<HMENU>,
 }
 
 impl Tray {
-    pub unsafe fn new(instance: HINSTANCE) -> Self {
+    pub unsafe fn new() -> Self {
         unsafe {
-            let icon = LoadImageW(
-                instance,
-                101 as PCWSTR,
-                IMAGE_ICON,
-                GetSystemMetrics(SM_CXSMICON),
-                GetSystemMetrics(SM_CYSMICON),
-                LR_SHARED,
-            );
-            Self {
+            let tray = Self {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-                icon,
+                icon_idle: Cell::new(null_mut()),
+                icon_running: Cell::new(null_mut()),
+                icon_paused: Cell::new(null_mut()),
+                current_visual: Cell::new(TrayVisual::Idle),
                 registered: Cell::new(false),
-                menu: Cell::new(null_mut()),
+            };
+            tray.rebuild_icons();
+            tray
+        }
+    }
+
+    pub unsafe fn rebuild_icons(&self) {
+        unsafe {
+            let size = GetSystemMetrics(SM_CXSMICON).max(16);
+            for slot in [&self.icon_idle, &self.icon_running, &self.icon_paused] {
+                let old = slot.replace(null_mut());
+                if !old.is_null() {
+                    DestroyIcon(old);
+                }
             }
+            self.icon_idle
+                .set(create_tray_icon(size, TrayVisual::Idle));
+            self.icon_running
+                .set(create_tray_icon(size, TrayVisual::Running));
+            self.icon_paused
+                .set(create_tray_icon(size, TrayVisual::Paused));
+        }
+    }
+
+    fn icon_for(&self, visual: TrayVisual) -> HICON {
+        match visual {
+            TrayVisual::Idle => self.icon_idle.get(),
+            TrayVisual::Running => self.icon_running.get(),
+            TrayVisual::Paused => self.icon_paused.get(),
         }
     }
 
@@ -54,18 +75,31 @@ impl Tray {
         self.registered.get()
     }
 
-    pub unsafe fn add(&self, hwnd: HWND, remaining: u64, lang: Language) {
+    pub unsafe fn ensure_added(
+        &self,
+        hwnd: HWND,
+        visual: TrayVisual,
+        seconds: u64,
+        indefinite: bool,
+        mode: WakeMode,
+        lang: Language,
+    ) {
         unsafe {
+            if self.registered.get() {
+                self.update(hwnd, visual, seconds, indefinite, mode, lang);
+                return;
+            }
             let mut data = Self::data(hwnd);
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             data.uCallbackMessage = CALLBACK;
-            data.hIcon = self.icon;
-            Self::tooltip(&mut data, remaining, lang);
+            data.hIcon = self.icon_for(visual);
+            self.current_visual.set(visual);
+            Self::write_tooltip(&mut data, visual, seconds, indefinite, mode, lang);
             if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                let version_set = Shell_NotifyIconW(NIM_SETVERSION, &data) != 0;
-                self.registered.set(version_set);
-                if !version_set {
+                let ok = Shell_NotifyIconW(NIM_SETVERSION, &data) != 0;
+                self.registered.set(ok);
+                if !ok {
                     Shell_NotifyIconW(NIM_DELETE, &data);
                 }
             } else {
@@ -74,125 +108,85 @@ impl Tray {
         }
     }
 
-    pub unsafe fn update(&self, hwnd: HWND, remaining: u64, lang: Language) {
+    pub unsafe fn update(
+        &self,
+        hwnd: HWND,
+        visual: TrayVisual,
+        seconds: u64,
+        indefinite: bool,
+        mode: WakeMode,
+        lang: Language,
+    ) {
         unsafe {
-            if self.registered.get() {
-                let mut data = Self::data(hwnd);
-                data.uFlags = NIF_TIP | NIF_SHOWTIP;
-                Self::tooltip(&mut data, remaining, lang);
-                Shell_NotifyIconW(NIM_MODIFY, &data);
+            if !self.registered.get() {
+                return;
             }
-            let menu = self.menu.get();
-            if !menu.is_null() {
-                let text = crate::wide(&Self::remaining(remaining, lang));
-                ModifyMenuW(
-                    menu,
-                    LABEL as u32,
-                    MF_BYCOMMAND | MF_STRING | MF_GRAYED,
-                    LABEL,
-                    text.as_ptr(),
-                );
+            let mut data = Self::data(hwnd);
+            let mut flags = NIF_TIP | NIF_SHOWTIP;
+            if self.current_visual.get() != visual {
+                self.current_visual.set(visual);
+                data.hIcon = self.icon_for(visual);
+                flags |= NIF_ICON;
             }
+            data.uFlags = flags;
+            Self::write_tooltip(&mut data, visual, seconds, indefinite, mode, lang);
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    pub unsafe fn notify_finished(&self, hwnd: HWND, lang: Language, silent: bool) {
+        unsafe {
+            if !self.registered.get() {
+                return;
+            }
+            let mut data = Self::data(hwnd);
+            data.uFlags = NIF_INFO | NIF_SHOWTIP;
+            data.dwInfoFlags = NIIF_INFO_FLAG | if silent { NIIF_NOSOUND_FLAG } else { 0 };
+            let title = lang.text("WakeTimer · Time's up", "WakeTimer · Süre tamamlandı");
+            let body = lang.text(
+                "Keep-awake timer ended. Automatic sleep is allowed again.",
+                "Uyanık tutma süresi doldu. Otomatik uyku tekrar serbest.",
+            );
+            for (dst, src) in data.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+                *dst = src;
+            }
+            for (dst, src) in data.szInfo.iter_mut().take(255).zip(body.encode_utf16()) {
+                *dst = src;
+            }
+            Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 
     pub unsafe fn remove(&self, hwnd: HWND) {
         unsafe {
-            if !self.menu.get().is_null() {
-                EndMenu();
-            }
             if self.registered.replace(false) {
                 Shell_NotifyIconW(NIM_DELETE, &Self::data(hwnd));
             }
         }
     }
 
-    pub unsafe fn event(
-        &self,
-        hwnd: HWND,
-        coords: WPARAM,
-        message: LPARAM,
-        remaining: u64,
-        lang: Language,
-    ) -> Option<Action> {
+    pub unsafe fn handle_event(&self, coords: WPARAM, message: LPARAM) -> Option<TrayEvent> {
         unsafe {
             if (message as usize >> 16) & 0xffff != ICON_ID as usize {
                 return None;
             }
-            match (message & 0xffff) as u32 {
-                NIN_SELECT | NIN_KEYSELECT => Some(Action::Open),
-                WM_CONTEXTMENU => {
-                    let mut cursor = POINT {
-                        x: coords as i16 as i32,
-                        y: (coords >> 16) as i16 as i32,
-                    };
-                    if cursor.x == -1 && cursor.y == -1 {
-                        GetCursorPos(&mut cursor);
-                    }
-                    self.popup(hwnd, cursor, remaining, lang)
+            let msg = (message & 0xffff) as u32;
+            let cursor_from_wparam = || {
+                let mut pt = POINT {
+                    x: coords as i16 as i32,
+                    y: (coords >> 16) as i16 as i32,
+                };
+                if (pt.x == 0 && pt.y == 0) || (pt.x == -1 && pt.y == -1) {
+                    GetCursorPos(&mut pt);
+                }
+                pt
+            };
+            match msg {
+                WM_LBUTTONDBLCLK => Some(TrayEvent::OpenMain),
+                NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
+                    Some(TrayEvent::ToggleFlyout(cursor_from_wparam()))
                 }
                 _ => None,
-            }
-        }
-    }
-
-    unsafe fn popup(
-        &self,
-        hwnd: HWND,
-        pos: POINT,
-        remaining: u64,
-        lang: Language,
-    ) -> Option<Action> {
-        unsafe {
-            if !self.menu.get().is_null() {
-                return None;
-            }
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return None;
-            }
-            let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
-            let window_label = if visible {
-                lang.text("Hide window", "Pencereyi gizle")
-            } else {
-                lang.text("Open window", "Pencereyi aç")
-            };
-            let add = |flags, id, text: &str| {
-                AppendMenuW(menu, flags | MF_STRING, id, crate::wide(text).as_ptr());
-            };
-            add(MF_GRAYED, LABEL, &Self::remaining(remaining, lang));
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            add(0, WINDOW, window_label);
-            add(0, PAUSE, lang.text("Pause", "Duraklat"));
-            add(0, STOP, lang.text("Stop", "Durdur"));
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            add(0, EXIT, lang.text("Exit", "Çıkış"));
-            self.menu.set(menu);
-            SetForegroundWindow(hwnd);
-            let picked = TrackPopupMenu(
-                menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                pos.x,
-                pos.y,
-                0,
-                hwnd,
-                std::ptr::null(),
-            ) as usize;
-            self.menu.set(null_mut());
-            DestroyMenu(menu);
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            match picked {
-                WINDOW if visible => Some(Action::Hide),
-                WINDOW => Some(Action::Open),
-                PAUSE => Some(Action::Pause),
-                STOP => Some(Action::Stop),
-                EXIT => Some(Action::Exit),
-                _ => {
-                    if self.registered.get() {
-                        Shell_NotifyIconW(NIM_SETFOCUS, &Self::data(hwnd));
-                    }
-                    None
-                }
             }
         }
     }
@@ -206,20 +200,56 @@ impl Tray {
         }
     }
 
-    fn tooltip(data: &mut NOTIFYICONDATAW, remaining: u64, lang: Language) {
-        let text = format!("WakeTimer · {}", Self::remaining(remaining, lang));
+    fn write_tooltip(
+        data: &mut NOTIFYICONDATAW,
+        visual: TrayVisual,
+        seconds: u64,
+        indefinite: bool,
+        mode: WakeMode,
+        lang: Language,
+    ) {
+        let clock = format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            (seconds / 60) % 60,
+            seconds % 60
+        );
+        let text = match visual {
+            TrayVisual::Running if indefinite => format!(
+                "WakeTimer · {} ({clock}) · {}",
+                lang.text("Active ∞", "Süresiz Aktif"),
+                mode.short_label(lang)
+            ),
+            TrayVisual::Running => format!(
+                "WakeTimer · {} ({clock}) · {}",
+                lang.text("Active", "Aktif"),
+                mode.short_label(lang)
+            ),
+            TrayVisual::Paused => format!(
+                "WakeTimer · {} ({clock})",
+                lang.text("Paused", "Duraklatıldı")
+            ),
+            TrayVisual::Idle => format!(
+                "WakeTimer · {}",
+                lang.text("Ready", "Hazır")
+            ),
+        };
+        data.szTip.fill(0);
         for (dst, src) in data.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
             *dst = src;
         }
     }
+}
 
-    fn remaining(remaining: u64, lang: Language) -> String {
-        format!(
-            "{}  {:02}:{:02}:{:02}",
-            lang.text("Time left", "Kalan süre"),
-            remaining / 3600,
-            remaining / 60 % 60,
-            remaining % 60
-        )
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            for slot in [&self.icon_idle, &self.icon_running, &self.icon_paused] {
+                let icon = slot.replace(null_mut());
+                if !icon.is_null() {
+                    DestroyIcon(icon);
+                }
+            }
+        }
     }
 }

@@ -133,4 +133,5 @@ try {
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($database)
     [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
 }
-Copy-Item -LiteralPath $msi -Destination $Output
+Copy-Item -LiteralPath $msi -Destination $Output -Force
+Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

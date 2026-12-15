@@ -1,967 +1,601 @@
 #![windows_subsystem = "windows"]
 
+mod canvas;
+mod overlays;
 mod prefs;
 mod tray;
 
-use prefs::{DEFAULT_PRESETS, Duration, Language, Settings, Theme};
+use canvas::{
+    DARK, Fonts, LIGHT, Painter, Palette, RectI, TrayVisual, apply_window_frame, paint_buffered,
+    scale_px,
+};
+use prefs::{
+    Language, MAX_MINUTES, PRESET_CHIPS, Settings, Theme, WakeMode, autostart_enabled, chip_label,
+    set_autostart, wide,
+};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::zeroed,
     ptr::{null, null_mut},
     result::Result::Ok,
 };
+use tray::{Tray, TrayEvent};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Gdi::*, GdiPlus::*},
-    System::{LibraryLoader::GetModuleHandleW, Power::*, SystemInformation::GetTickCount64},
+    System::{
+        Diagnostics::Debug::MessageBeep,
+        LibraryLoader::GetModuleHandleW,
+        Power::*,
+        SystemInformation::{GetLocalTime, GetTickCount64},
+        Threading::CreateMutexW,
+    },
     UI::{
-        Controls::*,
-        Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        Controls::WM_MOUSELEAVE,
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+            SetProcessDpiAwarenessContext,
         },
-        Shell::{DefSubclassProc, SetWindowSubclass},
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        },
         WindowsAndMessaging::*,
     },
 };
 use windows_sys::core::{PCWSTR, w};
 
-const TITLE: &str = "WakeTimer";
-const WIDTH: i32 = 556;
-const HOME_HEIGHT: i32 = 471;
-const SETTINGS_HEIGHT: i32 = 616;
-const WINDOW_CORNER_RADIUS: i32 = 16;
-const TIMER: usize = 1;
-const START: usize = 10;
-const STOP: usize = 11;
-const GEAR: usize = 12;
-const MINIMIZE: usize = 13;
-const CLOSE: usize = 14;
-const SAVE: usize = 15;
-const USE_CUSTOM: usize = 16;
-const PAUSE: usize = 17;
-const PRESET: usize = 20;
-const STEP: usize = 30;
-const THEME_CHOICE: usize = 40;
-const LANGUAGE_CHOICE: usize = 50;
-const PRESET_EDIT: usize = 120;
-const SS_NOPREFIX: u32 = 0x80;
-const PANEL: u32 = rgb(25, 32, 63);
-const WHITE: u32 = rgb(255, 255, 255);
-const ON_PANEL: u32 = rgb(205, 214, 241);
-const ON_PANEL_ACCENT: u32 = rgb(154, 230, 248);
+pub const TITLE: &str = "WakeTimer";
+pub const MAIN_CLASS: PCWSTR = w!("WakeTimerWindow");
+pub const MAIN_W: i32 = 368;
+pub const MAIN_H: i32 = 352;
 
-const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
-    red | green << 8 | blue << 16
-}
+const TICK_TIMER: usize = 1;
+const ANIM_TIMER: usize = 2;
+pub const WM_ACTIVATE_EXISTING: u32 = WM_APP + 10;
 
-struct Palette {
-    bg: u32,
-    surface: u32,
-    subdued: u32,
-    border: u32,
-    text: u32,
-    muted: u32,
-    disabled: u32,
-    accent: u32,
-    accent_bg: u32,
-    on_accent: u32,
-    accent_hover: u32,
-    danger: u32,
-}
-
-const DARK: Palette = Palette {
-    bg: rgb(16, 21, 34),
-    surface: rgb(25, 34, 52),
-    subdued: rgb(21, 28, 44),
-    border: rgb(49, 63, 88),
-    text: rgb(240, 243, 255),
-    muted: rgb(164, 177, 204),
-    disabled: rgb(129, 143, 170),
-    accent: rgb(170, 157, 255),
-    accent_bg: rgb(46, 43, 79),
-    on_accent: rgb(20, 15, 55),
-    accent_hover: rgb(190, 177, 255),
-    danger: rgb(255, 169, 181),
-};
-
-const LIGHT: Palette = Palette {
-    bg: rgb(245, 247, 252),
-    surface: WHITE,
-    subdued: rgb(235, 239, 247),
-    border: rgb(213, 220, 237),
-    text: rgb(26, 32, 54),
-    muted: rgb(78, 89, 115),
-    disabled: rgb(105, 118, 144),
-    accent: rgb(77, 63, 205),
-    accent_bg: rgb(237, 234, 255),
-    on_accent: WHITE,
-    accent_hover: rgb(94, 80, 221),
-    danger: rgb(167, 42, 67),
-};
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain([0]).collect()
-}
-
-struct Fonts {
-    body: HFONT,
-    medium: HFONT,
-    title: HFONT,
-    clock: HFONT,
-    number: HFONT,
-    small: HFONT,
-}
-
-struct Brushes {
-    bg: HBRUSH,
-    surface: HBRUSH,
-}
-
-impl Brushes {
-    unsafe fn new(palette: &Palette) -> Self {
-        unsafe {
-            Self {
-                bg: CreateSolidBrush(palette.bg),
-                surface: CreateSolidBrush(palette.surface),
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Fields {
-    hours: HWND,
-    minutes: HWND,
-}
-
-impl Fields {
-    const EMPTY: Self = Self {
-        hours: null_mut(),
-        minutes: null_mut(),
-    };
-}
-
-#[derive(Clone, Copy)]
-enum Status {
-    Ready,
-    Custom,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    Idle,
     Running,
     Paused,
-    Stopped,
     Finished,
-    TimerError,
-    SleepError,
-    ReleaseError,
 }
 
-impl Status {
-    fn label(self, lang: Language) -> &'static str {
-        match self {
-            Self::Ready => lang.text("Choose a duration and start", "Süre seç ve başlat"),
-            Self::Custom => lang.text("Custom duration selected", "Özel süre seçildi"),
-            Self::Running => lang.text("Keeping your PC awake", "Otomatik uyku engelleniyor"),
-            Self::Paused => lang.text(
-                "Paused · Automatic sleep allowed",
-                "Duraklatıldı · Otomatik uyku serbest",
-            ),
-            Self::Stopped => lang.text(
-                "Stopped · Automatic sleep allowed",
-                "Durduruldu · Otomatik uyku serbest",
-            ),
-            Self::Finished => lang.text(
-                "Time’s up · Automatic sleep allowed",
-                "Süre doldu · Otomatik uyku serbest",
-            ),
-            Self::TimerError => lang.text("Couldn’t start the timer", "Zamanlayıcı başlatılamadı"),
-            Self::SleepError => lang.text(
-                "Windows couldn’t block automatic sleep",
-                "Windows otomatik uykuyu engelleyemedi",
-            ),
-            Self::ReleaseError => lang.text(
-                "Couldn’t release the sleep request",
-                "Uyku engeli kaldırılamadı",
-            ),
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MainHit {
+    ChromePill,
+    ChromeSettings,
+    ChromeMinimize,
+    ChromeClose,
+    RingAdd,
+    ModeDisplay,
+    ModeSystem,
+    Chip(usize),
+    StepMinus,
+    StepPlus,
+    PrimaryAction,
+    ResetAction,
+    ThemeSeg(usize),
+    LangSeg(usize),
+    ToggleNotify,
+    ToggleSound,
+    ToggleAutostart,
 }
 
-struct App {
-    scale: i32,
-    fonts: Fonts,
-    icon: HICON,
-    dark_brushes: Brushes,
-    light_brushes: Brushes,
-    panel: HBRUSH,
-    clock: HWND,
-    status: HWND,
-    settings_status: HWND,
-    start: HWND,
-    pause_button: HWND,
-    stop: HWND,
-    gear: HWND,
-    preset_buttons: [HWND; DEFAULT_PRESETS.len()],
-    theme_buttons: [HWND; Theme::OPTIONS.len()],
-    language_buttons: [HWND; Language::OPTIONS.len()],
-    units: Vec<(HWND, bool)>,
-    preset_fields: [Fields; DEFAULT_PRESETS.len()],
-    custom: Fields,
-    steps: [HWND; 4],
-    use_custom: HWND,
-    home_controls: Vec<HWND>,
-    settings_controls: Vec<HWND>,
-    settings: Cell<Settings>,
-    settings_open: Cell<bool>,
-    draft_theme: Cell<Theme>,
-    draft_language: Cell<Language>,
-    dark: Cell<bool>,
-    deadline: Cell<Option<u64>>,
-    paused_ms: Cell<Option<u64>>,
-    current_status: Cell<Status>,
-    tray: tray::Tray,
-    total_seconds: Cell<u64>,
-    selected: Cell<Option<usize>>,
-    selected_duration: Cell<Duration>,
-    seconds_shown: Cell<u64>,
-}
-
-unsafe fn font(scale: i32, size: i32, weight: u32, family: &str) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -scale_px(size, scale),
-            0,
-            0,
-            0,
-            weight as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            wide(family).as_ptr(),
-        )
-    }
-}
-
-fn scale_px(value: i32, dpi: i32) -> i32 {
-    (value * dpi + 48) / 96
+pub struct App {
+    pub instance: HINSTANCE,
+    pub app_icon: HICON,
+    pub main_hwnd: Cell<HWND>,
+    pub pill_hwnd: Cell<HWND>,
+    pub flyout_hwnd: Cell<HWND>,
+    pub dpi: Cell<i32>,
+    pub fonts: RefCell<Fonts>,
+    pub settings: Cell<Settings>,
+    pub autostart: Cell<bool>,
+    pub dark: Cell<bool>,
+    pub main_has_dwm: Cell<bool>,
+    pub flyout_has_dwm: Cell<bool>,
+    pub settings_open: Cell<bool>,
+    pub pill_mode: Cell<bool>,
+    pub state: Cell<RunState>,
+    pub indefinite: Cell<bool>,
+    pub selected_minutes: Cell<u32>,
+    pub total_ms: Cell<u64>,
+    pub deadline_ms: Cell<u64>,
+    pub started_ms: Cell<u64>,
+    pub paused_ms: Cell<u64>,
+    pub shown_seconds: Cell<u64>,
+    pub ring_visual: Cell<f32>,
+    pub pulse_bright: Cell<bool>,
+    pub main_hover: Cell<Option<MainHit>>,
+    pub main_pressed: Cell<Option<MainHit>>,
+    pub main_focus: Cell<Option<MainHit>>,
+    pub main_tracking: Cell<bool>,
+    pub pill_hover: Cell<Option<overlays::PillHit>>,
+    pub pill_tracking: Cell<bool>,
+    pub flyout_hover: Cell<Option<overlays::FlyoutHit>>,
+    pub flyout_pressed: Cell<Option<overlays::FlyoutHit>>,
+    pub flyout_tracking: Cell<bool>,
+    pub flyout_closed_at: Cell<u64>,
+    pub tray: Tray,
 }
 
 impl App {
-    fn px(&self, value: i32) -> i32 {
-        scale_px(value, self.scale)
+    pub fn palette(&self) -> &'static Palette {
+        if self.dark.get() { &DARK } else { &LIGHT }
     }
 
-    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + w),
-            bottom: self.px(y + h),
+    pub fn px(&self, v: i32) -> i32 {
+        scale_px(v, self.dpi.get())
+    }
+
+    pub fn r(&self, x: i32, y: i32, w: i32, h: i32) -> RectI {
+        RectI::new(self.px(x), self.px(y), self.px(w), self.px(h))
+    }
+
+    pub fn language(&self) -> Language {
+        self.settings.get().language
+    }
+
+    pub fn tray_visual(&self) -> TrayVisual {
+        match self.state.get() {
+            RunState::Running => TrayVisual::Running,
+            RunState::Paused => TrayVisual::Paused,
+            RunState::Idle | RunState::Finished => TrayVisual::Idle,
         }
     }
 
-    fn point(&self, x: i32, y: i32) -> Point {
-        Point {
-            X: self.px(x),
-            Y: self.px(y),
+    pub fn target_ring_fraction(&self) -> f32 {
+        if self.indefinite.get() {
+            return 1.0;
+        }
+        match self.state.get() {
+            RunState::Running | RunState::Paused => {
+                let total_sec = (self.total_ms.get() / 1000).max(1);
+                (self.shown_seconds.get() as f32 / total_sec as f32).clamp(0.0, 1.0)
+            }
+            RunState::Idle | RunState::Finished => 1.0,
         }
     }
 
-    fn palette(&self) -> (&Palette, &Brushes) {
-        if self.dark.get() {
-            (&DARK, &self.dark_brushes)
+    unsafe fn apply_power_request(&self) -> bool {
+        let flags = if self.settings.get().mode.keep_display() {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
         } else {
-            (&LIGHT, &self.light_brushes)
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        };
+        unsafe { SetThreadExecutionState(flags) != 0 }
+    }
+
+    unsafe fn clear_power_request(&self) {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
         }
     }
 
-    unsafe fn control(
-        &self,
-        parent: HWND,
-        class: PCWSTR,
-        label: &str,
-        style: u32,
-        id: usize,
-        bounds: RECT,
-        font: HFONT,
-    ) -> HWND {
+    unsafe fn start_anim(&self) {
         unsafe {
-            let hwnd = CreateWindowExW(
-                0,
-                class,
-                wide(label).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                bounds.left,
-                bounds.top,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-                parent,
-                id as HMENU,
-                GetModuleHandleW(null()),
-                null(),
-            );
-            SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
-            hwnd
-        }
-    }
-
-    unsafe fn button(&self, hwnd: HWND, title: &str, id: usize, bounds: RECT) -> HWND {
-        unsafe {
-            let button = self.control(
-                hwnd,
-                w!("BUTTON"),
-                title,
-                WS_TABSTOP | BS_OWNERDRAW as u32,
-                id,
-                bounds,
-                self.fonts.body,
-            );
-            SetWindowSubclass(button, Some(button_proc), 1, 0);
-            button
-        }
-    }
-
-    unsafe fn build_controls(&mut self, hwnd: HWND) {
-        unsafe {
-            self.button(hwnd, "", MINIMIZE, self.rect(420, 6, 42, 32));
-            self.gear = self.button(hwnd, "", GEAR, self.rect(464, 6, 42, 32));
-            self.button(hwnd, "", CLOSE, self.rect(508, 6, 42, 32));
-            self.status = self.control(
-                hwnd,
-                w!("STATIC"),
-                "",
-                SS_NOPREFIX,
-                110,
-                self.rect(69, 85, 329, 22),
-                self.fonts.body,
-            );
-            self.clock = self.control(
-                hwnd,
-                w!("STATIC"),
-                "",
-                SS_NOPREFIX,
-                111,
-                self.rect(51, 106, 309, 61),
-                self.fonts.clock,
-            );
-            self.home_controls.extend([self.status, self.clock]);
-            self.show_time(prefs::seconds(self.selected_duration.get()));
-
-            for index in 0..self.preset_buttons.len() {
-                let x = 28 + (index % 3) as i32 * 170;
-                let y = 269 + (index / 3) as i32 * 54;
-                let button = self.button(hwnd, "", PRESET + index, self.rect(x, y, 160, 46));
-                self.preset_buttons[index] = button;
-                self.home_controls.push(button);
+            let hwnd = self.main_hwnd.get();
+            if !hwnd.is_null() {
+                SetTimer(hwnd, ANIM_TIMER, 16, None);
             }
-            self.start = self.button(hwnd, "", START, self.rect(28, 402, 232, 46));
-            self.pause_button = self.button(hwnd, "", PAUSE, self.rect(271, 402, 123, 46));
-            self.stop = self.button(hwnd, "", STOP, self.rect(405, 402, 123, 46));
-            self.home_controls
-                .extend([self.start, self.pause_button, self.stop]);
-            EnableWindow(self.pause_button, 0);
-            EnableWindow(self.stop, 0);
+        }
+    }
 
-            for index in 0..self.theme_buttons.len() {
-                let button = self.button(
-                    hwnd,
-                    "",
-                    THEME_CHOICE + index,
-                    self.rect(28 + index as i32 * 94, 137, 85, 42),
-                );
-                self.theme_buttons[index] = button;
-                self.settings_controls.push(button);
-            }
-            for (index, language) in Language::OPTIONS.into_iter().enumerate() {
-                let button = self.button(
-                    hwnd,
-                    language.label(),
-                    LANGUAGE_CHOICE + index,
-                    self.rect(329 + index as i32 * 104, 137, 95, 42),
-                );
-                self.language_buttons[index] = button;
-                self.settings_controls.push(button);
-            }
-            for index in 0..self.preset_fields.len() {
-                let x = 28 + (index % 3) as i32 * 170;
-                let y = 239 + (index / 3) as i32 * 73;
-                self.preset_fields[index] = Fields {
-                    hours: self.edit(hwnd, false, PRESET_EDIT + index * 2, x + 13, y, 54),
-                    minutes: self.edit(hwnd, true, PRESET_EDIT + index * 2 + 1, x + 89, y, 62),
-                };
-            }
-            self.custom = Fields {
-                hours: self.edit(hwnd, false, 101, 44, 430, 128),
-                minutes: self.edit(hwnd, true, 102, 300, 430, 128),
-            };
-            Self::set_duration(self.custom, self.selected_duration.get());
-            for index in 0..self.steps.len() {
-                let x = 185 + (index / 2) as i32 * 256 + (index % 2) as i32 * 39;
-                let button = self.button(hwnd, "", STEP + index, self.rect(x, 438, 34, 34));
-                self.steps[index] = button;
-                self.settings_controls.push(button);
-            }
-            self.settings_status = self.control(
-                hwnd,
-                w!("STATIC"),
-                "",
-                SS_NOPREFIX,
-                112,
-                self.rect(28, 508, 500, 23),
-                self.fonts.body,
+    pub unsafe fn sync_tray(&self) {
+        unsafe {
+            let s = self.settings.get();
+            self.tray.ensure_added(
+                self.main_hwnd.get(),
+                self.tray_visual(),
+                self.shown_seconds.get(),
+                self.indefinite.get(),
+                s.mode,
+                s.language,
             );
-            let save = self.button(hwnd, "", SAVE, self.rect(28, 546, 252, 46));
-            self.use_custom = self.button(hwnd, "", USE_CUSTOM, self.rect(292, 546, 236, 46));
-            self.settings_controls
-                .extend([self.settings_status, save, self.use_custom]);
-            for &control in &self.settings_controls {
-                ShowWindow(control, SW_HIDE);
+        }
+    }
+
+    pub unsafe fn repaint_all(&self) {
+        unsafe {
+            let main = self.main_hwnd.get();
+            if !main.is_null() && IsWindowVisible(main) != 0 {
+                InvalidateRect(main, null(), 0);
             }
-            self.refresh_language(hwnd);
-        }
-    }
-
-    unsafe fn edit(
-        &mut self,
-        hwnd: HWND,
-        minute: bool,
-        id: usize,
-        x: i32,
-        y: i32,
-        width: i32,
-    ) -> HWND {
-        unsafe {
-            let caption = self.control(
-                hwnd,
-                w!("STATIC"),
-                "",
-                SS_NOPREFIX,
-                0,
-                self.rect(x + 1, y, width, 18),
-                self.fonts.small,
-            );
-            SetWindowLongPtrW(caption, GWLP_USERDATA, 1);
-            self.units.push((caption, minute));
-            let edit = self.control(
-                hwnd,
-                w!("EDIT"),
-                "",
-                WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
-                id,
-                self.rect(x, y + 19, width, 28),
-                self.fonts.number,
-            );
-            SendMessageW(edit, EM_SETLIMITTEXT, 2, 0);
-            self.settings_controls.extend([caption, edit]);
-            edit
-        }
-    }
-
-    unsafe fn field_number(hwnd: HWND) -> Option<u32> {
-        unsafe {
-            let mut value = [0u16; 4];
-            let len = GetWindowTextW(hwnd, value.as_mut_ptr(), value.len() as i32) as usize;
-            if len == 0 {
-                return Some(0);
+            let flyout = self.flyout_hwnd.get();
+            if !flyout.is_null() && IsWindowVisible(flyout) != 0 {
+                InvalidateRect(flyout, null(), 0);
             }
-            String::from_utf16_lossy(&value[..len]).parse().ok()
+            if self.pill_mode.get() {
+                overlays::repaint_pill(self);
+            }
         }
     }
 
-    unsafe fn read_duration(fields: Fields) -> Option<Duration> {
+    pub unsafe fn toggle_start_pause(&self) {
         unsafe {
-            let duration = (
-                Self::field_number(fields.hours)?,
-                Self::field_number(fields.minutes)?,
-            );
-            prefs::valid(duration).then_some(duration)
+            match self.state.get() {
+                RunState::Running => self.pause(),
+                RunState::Paused => self.resume(),
+                RunState::Idle | RunState::Finished => self.start_fresh(),
+            }
         }
     }
 
-    unsafe fn set_duration(fields: Fields, (hours, minutes): Duration) {
+    unsafe fn start_fresh(&self) {
         unsafe {
-            Self::set_text(fields.hours, &hours.to_string());
-            Self::set_text(fields.minutes, &minutes.to_string());
-        }
-    }
-
-    unsafe fn set_text(hwnd: HWND, text: &str) {
-        unsafe {
-            SetWindowTextW(hwnd, wide(text).as_ptr());
-        }
-    }
-
-    unsafe fn adjust_custom(&self, step: usize) {
-        unsafe {
-            if self.deadline.get().is_some() {
+            let hwnd = self.main_hwnd.get();
+            if SetTimer(hwnd, TICK_TIMER, 250, None) == 0 {
                 return;
             }
-            let (field, limit) = if step < 2 {
-                (self.custom.hours, 99)
-            } else {
-                (self.custom.minutes, 59)
-            };
-            let value = Self::field_number(field).unwrap_or(0);
-            let value = if step.is_multiple_of(2) {
-                value.saturating_sub(1)
-            } else {
-                value + 1
-            };
-            Self::set_text(field, &value.min(limit).to_string());
-        }
-    }
-
-    unsafe fn choose_preset(&self, hwnd: HWND, index: usize) {
-        unsafe {
-            if self.deadline.get().is_some() {
+            if !self.apply_power_request() {
+                KillTimer(hwnd, TICK_TIMER);
                 return;
             }
-            self.selected.set(Some(index));
-            self.selected_duration
-                .set(self.settings.get().presets[index]);
-            self.paused_ms.set(None);
-            self.sync_controls(hwnd);
-            self.preview(hwnd);
-        }
-    }
-
-    unsafe fn preview(&self, hwnd: HWND) {
-        unsafe {
-            self.show_time(prefs::seconds(self.selected_duration.get()));
-            let prompt = if self.selected.get().is_some() {
-                Status::Ready
+            let now = GetTickCount64();
+            if self.indefinite.get() {
+                self.started_ms.set(now);
+                self.total_ms.set(0);
+                self.shown_seconds.set(0);
             } else {
-                Status::Custom
-            };
-            self.message(hwnd, prompt);
-            for button in self.preset_buttons {
-                InvalidateRect(button, null(), 0);
+                let mins = self.selected_minutes.get().clamp(1, MAX_MINUTES);
+                let ms = u64::from(mins) * 60_000;
+                self.total_ms.set(ms);
+                self.deadline_ms.set(now + ms);
+                self.shown_seconds.set(u64::from(mins) * 60);
             }
+            self.paused_ms.set(0);
+            self.state.set(RunState::Running);
+            self.pulse_bright.set(true);
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
         }
     }
 
-    fn language(&self) -> Language {
-        if self.settings_open.get() {
-            self.draft_language.get()
-        } else {
-            self.settings.get().language
-        }
-    }
-
-    fn start_label(&self, lang: Language) -> &'static str {
-        if self.paused_ms.get().is_some() {
-            lang.text("Resume", "Devam et")
-        } else {
-            lang.text("Start", "Başlat")
-        }
-    }
-
-    unsafe fn refresh_language(&self, hwnd: HWND) {
+    unsafe fn pause(&self) {
         unsafe {
-            let lang = self.language();
-            let gear = if self.settings_open.get() {
-                lang.text("Back to timer", "Sayaca dön")
+            if self.state.get() != RunState::Running {
+                return;
+            }
+            let now = GetTickCount64();
+            if self.indefinite.get() {
+                self.paused_ms.set(now.saturating_sub(self.started_ms.get()));
             } else {
-                lang.text("Settings", "Ayarlar")
-            };
-            for (id, label) in [
-                (START, self.start_label(lang)),
-                (PAUSE, lang.text("Pause", "Duraklat")),
-                (STOP, lang.text("Stop", "Durdur")),
-                (GEAR, gear),
-                (MINIMIZE, lang.text("Minimize", "Simge durumuna küçült")),
-                (CLOSE, lang.text("Close", "Kapat")),
-                (SAVE, lang.text("Save settings", "Ayarları kaydet")),
-                (
-                    USE_CUSTOM,
-                    lang.text("Use custom duration", "Özel süreyi seç"),
-                ),
-                (STEP, lang.text("Decrease hours", "Saati azalt")),
-                (STEP + 1, lang.text("Increase hours", "Saati artır")),
-                (STEP + 2, lang.text("Decrease minutes", "Dakikayı azalt")),
-                (STEP + 3, lang.text("Increase minutes", "Dakikayı artır")),
-            ] {
-                Self::set_text(GetDlgItem(hwnd, id as i32), label);
+                let rem = self.deadline_ms.get().saturating_sub(now);
+                if rem == 0 {
+                    self.complete_timer();
+                    return;
+                }
+                self.paused_ms.set(rem);
+                self.shown_seconds.set(rem.div_ceil(1000));
             }
-            for (button, theme) in self.theme_buttons.into_iter().zip(Theme::OPTIONS) {
-                Self::set_text(button, theme.label(lang));
+            self.clear_power_request();
+            KillTimer(self.main_hwnd.get(), TICK_TIMER);
+            self.state.set(RunState::Paused);
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
+        }
+    }
+
+    unsafe fn resume(&self) {
+        unsafe {
+            if self.state.get() != RunState::Paused {
+                return;
             }
-            for (button, value) in self
-                .preset_buttons
-                .into_iter()
-                .zip(self.settings.get().presets)
-            {
-                Self::set_text(button, &prefs::caption(value, lang));
+            let hwnd = self.main_hwnd.get();
+            if SetTimer(hwnd, TICK_TIMER, 250, None) == 0 {
+                return;
             }
-            for &(label, minute) in &self.units {
-                Self::set_text(
-                    label,
-                    if minute {
-                        lang.text("Minutes", "Dakika")
+            if !self.apply_power_request() {
+                KillTimer(hwnd, TICK_TIMER);
+                return;
+            }
+            let now = GetTickCount64();
+            let saved = self.paused_ms.get();
+            if self.indefinite.get() {
+                self.started_ms.set(now.saturating_sub(saved));
+            } else {
+                let ms = saved.max(1000);
+                self.deadline_ms.set(now + ms);
+                self.shown_seconds.set(ms.div_ceil(1000));
+            }
+            self.state.set(RunState::Running);
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
+        }
+    }
+
+    pub unsafe fn stop_reset(&self) {
+        unsafe {
+            if matches!(self.state.get(), RunState::Idle) {
+                return;
+            }
+            self.clear_power_request();
+            KillTimer(self.main_hwnd.get(), TICK_TIMER);
+            self.state.set(RunState::Idle);
+            self.paused_ms.set(0);
+            if self.indefinite.get() {
+                self.shown_seconds.set(0);
+            } else {
+                self.shown_seconds
+                    .set(u64::from(self.selected_minutes.get()) * 60);
+            }
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
+        }
+    }
+
+    unsafe fn complete_timer(&self) {
+        unsafe {
+            self.clear_power_request();
+            KillTimer(self.main_hwnd.get(), TICK_TIMER);
+            self.state.set(RunState::Finished);
+            self.paused_ms.set(0);
+            self.shown_seconds
+                .set(u64::from(self.selected_minutes.get()) * 60);
+            let s = self.settings.get();
+            if s.sound_on_finish {
+                MessageBeep(MB_ICONASTERISK);
+            }
+            self.sync_tray();
+            if s.notify_on_finish {
+                self.tray
+                    .notify_finished(self.main_hwnd.get(), s.language, !s.sound_on_finish);
+            }
+            self.start_anim();
+            self.repaint_all();
+        }
+    }
+
+    pub unsafe fn select_preset(&self, minutes: u32) {
+        unsafe {
+            let mut s = self.settings.get();
+            if minutes == 0 {
+                self.indefinite.set(true);
+                s.last_minutes = 0;
+                let _ = s.save();
+                self.settings.set(s);
+                match self.state.get() {
+                    RunState::Running => {
+                        self.started_ms.set(GetTickCount64());
+                        self.shown_seconds.set(0);
+                    }
+                    RunState::Paused => {
+                        self.paused_ms.set(0);
+                        self.shown_seconds.set(0);
+                    }
+                    RunState::Idle | RunState::Finished => {
+                        self.state.set(RunState::Idle);
+                        self.shown_seconds.set(0);
+                    }
+                }
+            } else {
+                let clamped = minutes.clamp(1, MAX_MINUTES);
+                self.indefinite.set(false);
+                self.selected_minutes.set(clamped);
+                s.last_minutes = clamped;
+                let _ = s.save();
+                self.settings.set(s);
+                let ms = u64::from(clamped) * 60_000;
+                self.total_ms.set(ms);
+                match self.state.get() {
+                    RunState::Running => {
+                        self.deadline_ms.set(GetTickCount64() + ms);
+                        self.shown_seconds.set(u64::from(clamped) * 60);
+                    }
+                    RunState::Paused => {
+                        self.paused_ms.set(ms);
+                        self.shown_seconds.set(u64::from(clamped) * 60);
+                    }
+                    RunState::Idle | RunState::Finished => {
+                        self.state.set(RunState::Idle);
+                        self.shown_seconds.set(u64::from(clamped) * 60);
+                    }
+                }
+            }
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
+        }
+    }
+
+    pub unsafe fn adjust_minutes(&self, delta_min: i32) {
+        unsafe {
+            if delta_min == 0 {
+                return;
+            }
+            if self.indefinite.get() {
+                if delta_min > 0 {
+                    self.select_preset(delta_min as u32);
+                }
+                return;
+            }
+            let max_ms = u64::from(MAX_MINUTES) * 60_000;
+            match self.state.get() {
+                RunState::Running => {
+                    let now = GetTickCount64();
+                    let cur_ms = self.deadline_ms.get().saturating_sub(now);
+                    let next_ms = if delta_min > 0 {
+                        (cur_ms + (delta_min as u64) * 60_000).min(max_ms)
                     } else {
-                        lang.text("Hours", "Saat")
-                    },
-                );
-            }
-            Self::set_text(self.status, self.current_status.get().label(lang));
-            if self.deadline.get().is_some() {
-                self.tray
-                    .update(hwnd, self.seconds_shown.get(), self.settings.get().language);
-            }
-            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
-        }
-    }
-
-    unsafe fn refresh_theme(&self, hwnd: HWND) {
-        unsafe {
-            let theme = if self.settings_open.get() {
-                self.draft_theme.get()
-            } else {
-                self.settings.get().theme
-            };
-            if self.dark.replace(theme.is_dark()) != self.dark.get() {
-                RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
-            }
-        }
-    }
-
-    unsafe fn toggle_settings(&self, hwnd: HWND) {
-        unsafe {
-            let open = !self.settings_open.get();
-            if open {
-                let settings = self.settings.get();
-                self.draft_theme.set(settings.theme);
-                self.draft_language.set(settings.language);
-                for (fields, duration) in self.preset_fields.into_iter().zip(settings.presets) {
-                    Self::set_duration(fields, duration);
+                        cur_ms
+                            .saturating_sub((-delta_min as u64) * 60_000)
+                            .max(60_000)
+                    };
+                    self.deadline_ms.set(now + next_ms);
+                    self.total_ms.set(self.total_ms.get().max(next_ms));
+                    self.shown_seconds.set(next_ms.div_ceil(1000));
                 }
-                Self::set_text(self.settings_status, "");
+                RunState::Paused => {
+                    let cur_ms = self.paused_ms.get();
+                    let next_ms = if delta_min > 0 {
+                        (cur_ms + (delta_min as u64) * 60_000).min(max_ms)
+                    } else {
+                        cur_ms
+                            .saturating_sub((-delta_min as u64) * 60_000)
+                            .max(60_000)
+                    };
+                    self.paused_ms.set(next_ms);
+                    self.total_ms.set(self.total_ms.get().max(next_ms));
+                    self.shown_seconds.set(next_ms.div_ceil(1000));
+                }
+                RunState::Idle | RunState::Finished => {
+                    self.state.set(RunState::Idle);
+                    let cur = self.selected_minutes.get() as i32;
+                    let next = (cur + delta_min).clamp(1, MAX_MINUTES as i32) as u32;
+                    self.selected_minutes.set(next);
+                    self.total_ms.set(u64::from(next) * 60_000);
+                    self.shown_seconds.set(u64::from(next) * 60);
+                    let mut s = self.settings.get();
+                    s.last_minutes = next;
+                    self.settings.set(s);
+                    let _ = s.save();
+                }
             }
-            self.display(hwnd, open);
+            self.sync_tray();
+            self.start_anim();
+            self.repaint_all();
         }
     }
 
-    unsafe fn display(&self, hwnd: HWND, settings: bool) {
+    pub unsafe fn set_wake_mode(&self, mode: WakeMode) {
         unsafe {
-            self.settings_open.set(settings);
-            SetFocus(self.gear);
-            let (hide, show) = if settings {
-                (&self.home_controls, &self.settings_controls)
-            } else {
-                (&self.settings_controls, &self.home_controls)
-            };
-            for &control in hide {
-                ShowWindow(control, SW_HIDE);
-            }
-            for &control in show {
-                ShowWindow(control, SW_SHOWNA);
-            }
-            self.resize(hwnd, settings);
-            self.refresh_theme(hwnd);
-            self.refresh_language(hwnd);
-        }
-    }
-
-    unsafe fn resize(&self, hwnd: HWND, settings: bool) {
-        unsafe {
-            let mut window = RECT::default();
-            GetWindowRect(hwnd, &mut window);
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..zeroed()
-            };
-            let monitor_handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let height = self.px(if settings {
-                SETTINGS_HEIGHT
-            } else {
-                HOME_HEIGHT
-            });
-            let mut y = window.top;
-            if GetMonitorInfoW(monitor_handle, &mut monitor) != 0 {
-                y = y
-                    .min(monitor.rcWork.bottom - height)
-                    .max(monitor.rcWork.top);
-            }
-            let width = self.px(WIDTH);
-            if SetWindowPos(
-                hwnd,
-                null_mut(),
-                window.left,
-                y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            ) != 0
-            {
-                round_window(hwnd, width, height, self.scale);
-            }
-        }
-    }
-
-    unsafe fn save(&self, hwnd: HWND, select_custom: bool) {
-        unsafe {
-            if !self.settings_open.get() || (select_custom && self.deadline.get().is_some()) {
+            let mut s = self.settings.get();
+            if s.mode == mode {
                 return;
             }
-            let mut settings = self.settings.get();
-            settings.theme = self.draft_theme.get();
-            settings.language = self.draft_language.get();
-            let lang = settings.language;
-            for (position, (duration, fields)) in settings
-                .presets
-                .iter_mut()
-                .zip(self.preset_fields)
-                .enumerate()
-            {
-                let Some(value) = Self::read_duration(fields) else {
-                    self.setting_error(
-                        &format!(
-                            "{} {}: {}",
-                            lang.text("Preset", "Hazır süre"),
-                            position + 1,
-                            lang.text(
-                                "enter 0–99 hours and 0–59 minutes. Minimum 1 minute.",
-                                "saat 0–99, dakika 0–59. En az 1 dakika seç."
-                            )
-                        ),
-                        fields,
+            s.mode = mode;
+            self.settings.set(s);
+            let _ = s.save();
+            if self.state.get() == RunState::Running {
+                let _ = self.apply_power_request();
+            }
+            self.sync_tray();
+            self.repaint_all();
+        }
+    }
+
+    unsafe fn set_theme(&self, theme: Theme) {
+        unsafe {
+            let mut s = self.settings.get();
+            s.theme = theme;
+            self.settings.set(s);
+            let _ = s.save();
+            self.refresh_theme(true);
+        }
+    }
+
+    unsafe fn set_language(&self, lang: Language) {
+        unsafe {
+            let mut s = self.settings.get();
+            s.language = lang;
+            self.settings.set(s);
+            let _ = s.save();
+            self.sync_tray();
+            self.repaint_all();
+        }
+    }
+
+    pub unsafe fn refresh_theme(&self, force: bool) {
+        unsafe {
+            let is_dark = self.settings.get().theme.is_dark();
+            if force || self.dark.replace(is_dark) != is_dark {
+                self.dark.set(is_dark);
+                let main = self.main_hwnd.get();
+                if !main.is_null() {
+                    let has_dwm = apply_window_frame(
+                        main,
+                        self.px(MAIN_W),
+                        self.px(MAIN_H),
+                        self.dpi.get(),
+                        is_dark,
+                        self.palette(),
                     );
-                    return;
-                };
-                *duration = value;
-            }
-            let custom = if select_custom {
-                let Some(value) = Self::read_duration(self.custom) else {
-                    self.setting_error(
-                        lang.text(
-                            "Enter 0–99 hours and 0–59 minutes. Minimum 1 minute.",
-                            "Saat 0–99, dakika 0–59. En az 1 dakika seç.",
-                        ),
-                        self.custom,
+                    self.main_has_dwm.set(has_dwm);
+                }
+                let flyout = self.flyout_hwnd.get();
+                if !flyout.is_null() {
+                    let has_dwm = apply_window_frame(
+                        flyout,
+                        self.px(overlays::FLYOUT_W),
+                        self.px(overlays::FLYOUT_H),
+                        self.dpi.get(),
+                        is_dark,
+                        self.palette(),
                     );
-                    return;
-                };
-                Some(value)
-            } else {
-                None
-            };
-            if settings.save().is_err() {
-                Self::set_text(
-                    self.settings_status,
-                    lang.text(
-                        "Couldn’t save settings. Try again.",
-                        "Ayarlar kaydedilemedi. Tekrar dene.",
-                    ),
-                );
-                return;
-            }
-            self.settings.set(settings);
-            if let Some(value) = custom {
-                self.paused_ms.set(None);
-                self.selected.set(None);
-                self.selected_duration.set(value);
-            } else if let Some(index) = self.selected.get() {
-                self.selected_duration.set(settings.presets[index]);
-            }
-            if self.deadline.get().is_none() && self.paused_ms.get().is_none() {
-                self.preview(hwnd);
-            }
-            self.sync_controls(hwnd);
-            self.display(hwnd, false);
-        }
-    }
-
-    unsafe fn setting_error(&self, text: &str, fields: Fields) {
-        unsafe {
-            Self::set_text(self.settings_status, text);
-            let invalid_hours = Self::field_number(fields.hours).is_none_or(|number| number > 99);
-            SetFocus(if invalid_hours {
-                fields.hours
-            } else {
-                fields.minutes
-            });
-        }
-    }
-
-    unsafe fn show_time(&self, seconds: u64) {
-        unsafe {
-            Self::set_text(
-                self.clock,
-                &format!(
-                    "{:02}:{:02}:{:02}",
-                    seconds / 3600,
-                    seconds / 60 % 60,
-                    seconds % 60
-                ),
-            );
-            self.seconds_shown.set(seconds);
-        }
-    }
-
-    unsafe fn message(&self, hwnd: HWND, status: Status) {
-        unsafe {
-            self.current_status.set(status);
-            Self::set_text(self.status, status.label(self.language()));
-            if !self.settings_open.get() {
-                InvalidateRect(hwnd, &self.rect(45, 80, 464, 109), 0);
-            }
-        }
-    }
-
-    unsafe fn sync_controls(&self, hwnd: HWND) {
-        unsafe {
-            let running = self.deadline.get().is_some();
-            let focused = GetFocus();
-            for control in self.preset_buttons.into_iter().chain(self.steps).chain([
-                self.custom.hours,
-                self.custom.minutes,
-                self.start,
-                self.use_custom,
-            ]) {
-                EnableWindow(control, i32::from(!running));
-            }
-            EnableWindow(self.pause_button, i32::from(running));
-            EnableWindow(
-                self.stop,
-                i32::from(running || self.paused_ms.get().is_some()),
-            );
-            Self::set_text(self.start, self.start_label(self.language()));
-            if !self.settings_open.get() && GetForegroundWindow() == hwnd {
-                if running && focused == self.start {
-                    SetFocus(self.pause_button);
-                } else if !running && (focused == self.pause_button || focused == self.stop) {
-                    SetFocus(self.start);
+                    self.flyout_has_dwm.set(has_dwm);
                 }
+                self.repaint_all();
             }
         }
     }
 
-    unsafe fn start(&self, hwnd: HWND) {
+    unsafe fn tick(&self) {
         unsafe {
-            if self.deadline.get().is_some() {
+            if self.state.get() != RunState::Running {
                 return;
             }
-            if SetTimer(hwnd, TIMER, 250, None) == 0 {
-                self.message(hwnd, Status::TimerError);
-                return;
-            }
-            if SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) == 0 {
-                KillTimer(hwnd, TIMER);
-                self.message(hwnd, Status::SleepError);
-                return;
-            }
-            let milliseconds = if let Some(ms) = self.paused_ms.take() {
-                ms
-            } else {
-                let seconds = prefs::seconds(self.selected_duration.get());
-                self.total_seconds.set(seconds);
-                seconds * 1000
-            };
-            let seconds = milliseconds.div_ceil(1000);
-            self.deadline.set(Some(GetTickCount64() + milliseconds));
-            self.tray.add(hwnd, seconds, self.settings.get().language);
-            self.sync_controls(hwnd);
-            self.show_time(seconds);
-            self.message(hwnd, Status::Running);
-        }
-    }
-
-    unsafe fn release_running(&self, hwnd: HWND, restore: bool) -> bool {
-        unsafe {
-            if SetThreadExecutionState(ES_CONTINUOUS) == 0 {
-                self.message(hwnd, Status::ReleaseError);
-                return false;
-            }
-            self.deadline.set(None);
-            KillTimer(hwnd, TIMER);
-            self.tray.remove(hwnd);
-            if restore && IsWindowVisible(hwnd) == 0 {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-            true
-        }
-    }
-
-    unsafe fn pause(&self, hwnd: HWND) {
-        unsafe {
-            let Some(deadline) = self.deadline.get() else {
-                return;
-            };
-            let remaining = deadline.saturating_sub(GetTickCount64());
-            if remaining == 0 {
-                self.finish(hwnd, true);
-            } else if self.release_running(hwnd, true) {
-                self.paused_ms.set(Some(remaining));
-                self.sync_controls(hwnd);
-                self.show_time(remaining.div_ceil(1000));
-                self.message(hwnd, Status::Paused);
-            }
-        }
-    }
-
-    unsafe fn finish(&self, hwnd: HWND, finished: bool) {
-        unsafe {
-            let exit_after = finished && IsWindowVisible(hwnd) == 0;
-            if self.deadline.get().is_some() {
-                if !self.release_running(hwnd, !exit_after) {
-                    return;
+            let now = GetTickCount64();
+            self.pulse_bright.set((now / 750) % 2 == 0);
+            if self.indefinite.get() {
+                let elapsed = now.saturating_sub(self.started_ms.get()) / 1000;
+                if elapsed != self.shown_seconds.get() {
+                    self.shown_seconds.set(elapsed);
+                    self.sync_tray();
                 }
-            } else if self.paused_ms.get().is_none() {
-                return;
-            }
-            if exit_after {
-                DestroyWindow(hwnd);
-                return;
-            }
-            self.paused_ms.set(None);
-            self.sync_controls(hwnd);
-            if finished {
-                self.show_time(0);
-                self.message(hwnd, Status::Finished);
+                self.repaint_all();
             } else {
-                self.preview(hwnd);
-                self.message(hwnd, Status::Stopped);
-            }
-        }
-    }
-
-    unsafe fn tick(&self, hwnd: HWND) {
-        unsafe {
-            let Some(deadline) = self.deadline.get() else {
-                return;
-            };
-            let remaining = deadline.saturating_sub(GetTickCount64()).div_ceil(1000);
-            if remaining == 0 {
-                self.finish(hwnd, true);
-            } else if remaining != self.seconds_shown.get() {
-                self.show_time(remaining);
-                self.tray
-                    .update(hwnd, remaining, self.settings.get().language);
-                if !self.settings_open.get() {
-                    InvalidateRect(hwnd, &self.rect(404, 83, 100, 100), 0);
-                }
-            }
-        }
-    }
-
-    unsafe fn hide_or_minimize(&self, hwnd: HWND) {
-        unsafe {
-            ShowWindow(
-                hwnd,
-                if self.tray.registered() {
-                    SW_HIDE
+                let rem_ms = self.deadline_ms.get().saturating_sub(now);
+                if rem_ms == 0 {
+                    self.complete_timer();
                 } else {
-                    SW_MINIMIZE
-                },
-            );
+                    let rem_sec = rem_ms.div_ceil(1000);
+                    if rem_sec != self.shown_seconds.get() {
+                        self.shown_seconds.set(rem_sec);
+                        self.ring_visual.set(self.target_ring_fraction());
+                        self.sync_tray();
+                    }
+                    self.repaint_all();
+                }
+            }
         }
     }
 
-    unsafe fn open_window(&self, hwnd: HWND) {
+    unsafe fn step_anim(&self) {
         unsafe {
+            let target = self.target_ring_fraction();
+            let cur = self.ring_visual.get();
+            let diff = target - cur;
+            if diff.abs() < 0.006 {
+                self.ring_visual.set(target);
+                KillTimer(self.main_hwnd.get(), ANIM_TIMER);
+            } else {
+                self.ring_visual.set(cur + diff * 0.28);
+            }
+            self.repaint_all();
+        }
+    }
+
+    pub unsafe fn enter_pill_mode(&self) {
+        unsafe {
+            overlays::hide_flyout(self);
+            self.pill_mode.set(true);
+            ShowWindow(self.main_hwnd.get(), SW_HIDE);
+            overlays::show_pill(self);
+        }
+    }
+
+    pub unsafe fn show_main_window(&self) {
+        unsafe {
+            overlays::hide_flyout(self);
+            if self.pill_mode.replace(false) {
+                overlays::hide_pill(self);
+            }
+            let hwnd = self.main_hwnd.get();
             ShowWindow(
                 hwnd,
                 if IsIconic(hwnd) != 0 {
@@ -971,676 +605,962 @@ impl App {
                 },
             );
             SetForegroundWindow(hwnd);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 
-    unsafe fn close_window(&self, hwnd: HWND) {
+    pub unsafe fn hide_to_tray(&self) {
         unsafe {
-            if self.deadline.get().is_some() {
-                self.hide_or_minimize(hwnd);
+            overlays::hide_flyout(self);
+            if self.tray.registered() {
+                if self.pill_mode.get() {
+                    overlays::hide_pill(self);
+                    self.pill_mode.set(false);
+                }
+                ShowWindow(self.main_hwnd.get(), SW_HIDE);
             } else {
-                DestroyWindow(hwnd);
+                ShowWindow(self.main_hwnd.get(), SW_MINIMIZE);
             }
         }
     }
 
-    unsafe fn tray_event(&self, hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    pub unsafe fn close_main(&self) {
         unsafe {
-            if self.deadline.get().is_none() {
-                return;
-            }
-            let action = self.tray.event(
-                hwnd,
-                wp,
-                lp,
-                self.seconds_shown.get(),
-                self.settings.get().language,
-            );
-            match action {
-                Some(tray::Action::Open) => self.open_window(hwnd),
-                Some(tray::Action::Hide) => self.hide_or_minimize(hwnd),
-                Some(tray::Action::Pause) => self.pause(hwnd),
-                Some(tray::Action::Stop) => self.finish(hwnd, false),
-                Some(tray::Action::Exit) => {
-                    DestroyWindow(hwnd);
-                }
-                None => {}
-            }
-        }
-    }
-}
-
-impl App {
-    unsafe fn paint(&self, hwnd: HWND) {
-        unsafe {
-            let mut paint = zeroed();
-            let dc = BeginPaint(hwnd, &mut paint);
-            let (colors, brushes) = self.palette();
-            FillRect(dc, &paint.rcPaint, brushes.bg);
-            if !self.icon.is_null() {
-                DrawIconEx(
-                    dc,
-                    self.px(18),
-                    self.px(8),
-                    self.icon,
-                    self.px(27),
-                    self.px(27),
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
-            }
-            draw_text(
-                dc,
-                self.fonts.body,
-                colors.text,
-                self.rect(50, 0, 280, 44),
-                TITLE,
-                DT_LEFT,
-            );
-            fill(dc, &self.rect(0, 44, WIDTH, 1), colors.border);
-            if self.settings_open.get() {
-                self.paint_settings(dc, colors);
+            if matches!(self.state.get(), RunState::Running | RunState::Paused) {
+                self.hide_to_tray();
             } else {
-                self.paint_home(dc, colors);
+                self.exit_app();
             }
-            EndPaint(hwnd, &paint);
         }
     }
 
-    unsafe fn paint_home(&self, dc: HDC, colors: &Palette) {
+    pub unsafe fn exit_app(&self) {
         unsafe {
-            let lang = self.language();
-            if let Some(graphics) = Canvas::new(dc) {
-                graphics.round(self.rect(28, 59, 500, 154), self.px(20), PANEL);
-                graphics.round(
-                    self.rect(52, 92, 7, 7),
-                    self.px(4),
-                    if self.deadline.get().is_some() {
-                        ON_PANEL_ACCENT
-                    } else {
-                        rgb(145, 159, 204)
-                    },
-                );
-                let dial = self.rect(409, 88, 90, 90);
-                graphics.arc(dial, rgb(72, 87, 133), self.px(5), 360.0);
-                if self.deadline.get().is_some() || self.paused_ms.get().is_some() {
-                    let fraction =
-                        self.seconds_shown.get() as f32 / self.total_seconds.get() as f32;
-                    graphics.arc(
-                        dial,
-                        if self.deadline.get().is_some() {
-                            ON_PANEL_ACCENT
-                        } else {
-                            rgb(158, 148, 230)
-                        },
-                        self.px(5),
-                        360.0 * fraction,
-                    );
-                }
-                graphics.lines(
-                    &[
-                        self.point(454, 116),
-                        self.point(454, 134),
-                        self.point(465, 141),
-                    ],
-                    ON_PANEL,
-                    self.px(2),
-                );
-            }
-            for (x, unit) in [
-                (52, lang.text("Hours", "Saat")),
-                (119, lang.text("Minutes", "Dakika")),
-                (186, lang.text("Seconds", "Saniye")),
-            ] {
-                draw_text(
-                    dc,
-                    self.fonts.body,
-                    ON_PANEL,
-                    self.rect(x, 171, 57, 21),
-                    unit,
-                    DT_CENTER,
-                );
-            }
-            draw_text(
-                dc,
-                self.fonts.medium,
-                colors.text,
-                self.rect(28, 233, 500, 25),
-                lang.text("Presets", "Hazır süreler"),
-                DT_LEFT,
-            );
-            fill(dc, &self.rect(28, 385, 500, 1), colors.border);
+            overlays::hide_flyout(self);
+            overlays::hide_pill(self);
+            DestroyWindow(self.main_hwnd.get());
         }
     }
 
-    unsafe fn paint_settings(&self, dc: HDC, colors: &Palette) {
-        unsafe {
-            let lang = self.language();
-            draw_text(
-                dc,
-                self.fonts.title,
-                colors.text,
-                self.rect(28, 58, 500, 38),
-                lang.text("Settings", "Ayarlar"),
-                DT_LEFT,
-            );
-            for (x, y, label) in [
-                (28, 103, lang.text("Theme", "Tema")),
-                (329, 103, lang.text("Language", "Dil")),
-                (28, 197, lang.text("Presets", "Hazır süreler")),
-                (28, 392, lang.text("Custom duration", "Özel süre")),
-            ] {
-                draw_text(
-                    dc,
-                    self.fonts.medium,
-                    colors.text,
-                    self.rect(x, y, 195, 25),
-                    label,
-                    DT_LEFT,
-                );
+    // ---- Layout & Hit Testing for Fluent Main Window ----
+
+    fn hit_test_main(&self, x: i32, y: i32) -> Option<MainHit> {
+        for (rect, hit) in self.chrome_rects() {
+            if rect.contains(x, y) {
+                return Some(hit);
             }
-            if let Some(graphics) = Canvas::new(dc) {
-                let focus = GetFocus();
-                for (i, fields) in self.preset_fields.into_iter().enumerate() {
-                    let x = 28 + (i % 3) as i32 * 170;
-                    let y = 232 + (i / 3) as i32 * 73;
-                    let active = focus == fields.hours || focus == fields.minutes;
-                    self.field_card(&graphics, x, y, 160, 63, active, colors);
-                    fill(dc, &self.rect(x + 76, y + 12, 1, 39), colors.border);
-                }
-                for (x, field) in [(28, self.custom.hours), (284, self.custom.minutes)] {
-                    self.field_card(&graphics, x, 422, 244, 68, focus == field, colors);
+        }
+        if self.settings_open.get() {
+            for i in 0..Theme::OPTIONS.len() {
+                if self.theme_seg_rect(i).contains(x, y) {
+                    return Some(MainHit::ThemeSeg(i));
                 }
             }
-            fill(dc, &self.rect(28, 532, 500, 1), colors.border);
+            for i in 0..Language::OPTIONS.len() {
+                if self.lang_seg_rect(i).contains(x, y) {
+                    return Some(MainHit::LangSeg(i));
+                }
+            }
+            if self.r(16, 178, 336, 44).contains(x, y) {
+                return Some(MainHit::ToggleNotify);
+            }
+            if self.r(16, 228, 336, 44).contains(x, y) {
+                return Some(MainHit::ToggleSound);
+            }
+            if self.r(16, 278, 336, 44).contains(x, y) {
+                return Some(MainHit::ToggleAutostart);
+            }
+            None
+        } else {
+            if self.r(30, 68, 72, 72).contains(x, y) {
+                return Some(MainHit::RingAdd);
+            }
+            if self.r(20, 170, 162, 30).contains(x, y) {
+                return Some(MainHit::ModeDisplay);
+            }
+            if self.r(186, 170, 162, 30).contains(x, y) {
+                return Some(MainHit::ModeSystem);
+            }
+            for (i, rect) in self.chip_rects().into_iter().enumerate() {
+                if rect.contains(x, y) {
+                    return Some(MainHit::Chip(i));
+                }
+            }
+            if self.r(282, 214, 33, 32).contains(x, y) {
+                return Some(MainHit::StepMinus);
+            }
+            if self.r(319, 214, 33, 32).contains(x, y) {
+                return Some(MainHit::StepPlus);
+            }
+            if self.r(16, 288, 238, 46).contains(x, y) {
+                return Some(MainHit::PrimaryAction);
+            }
+            let can_reset = matches!(self.state.get(), RunState::Running | RunState::Paused);
+            if can_reset && self.r(262, 288, 90, 46).contains(x, y) {
+                return Some(MainHit::ResetAction);
+            }
+            None
         }
     }
 
-    fn field_card(
-        &self,
-        graphics: &Canvas,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        active: bool,
-        colors: &Palette,
-    ) {
-        graphics.round(
-            self.rect(x, y, w, h),
-            self.px(12),
-            if active { colors.accent } else { colors.border },
-        );
-        let edge = if active { 2 } else { 1 };
-        graphics.round(
-            self.rect(x + edge, y + edge, w - 2 * edge, h - 2 * edge),
-            self.px(11),
-            colors.surface,
-        );
+    fn chrome_rects(&self) -> [(RectI, MainHit); 4] {
+        [
+            (self.r(244, 8, 26, 26), MainHit::ChromePill),
+            (self.r(273, 8, 26, 26), MainHit::ChromeSettings),
+            (self.r(302, 8, 26, 26), MainHit::ChromeMinimize),
+            (self.r(331, 8, 26, 26), MainHit::ChromeClose),
+        ]
     }
 
-    unsafe fn draw_button(&self, item: &DRAWITEMSTRUCT) {
+    fn chip_rects(&self) -> [RectI; 5] {
+        [
+            self.r(16, 214, 46, 32),
+            self.r(66, 214, 46, 32),
+            self.r(116, 214, 42, 32),
+            self.r(162, 214, 42, 32),
+            self.r(208, 214, 68, 32),
+        ]
+    }
+
+    fn theme_seg_rect(&self, idx: usize) -> RectI {
+        let x = 128 + (idx as i32) * 74;
+        self.r(x, 82, 70, 28)
+    }
+
+    fn lang_seg_rect(&self, idx: usize) -> RectI {
+        let x = 128 + (idx as i32) * 111;
+        self.r(x, 128, 107, 28)
+    }
+
+    unsafe fn activate_main_hit(&self, hit: MainHit) {
         unsafe {
-            let (colors, _) = self.palette();
-            let lang = self.language();
-            let dc = item.hDC;
-            let id = item.CtlID as usize;
-            let r = item.rcItem;
-            let focused = item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
-            let enabled = item.itemState & ODS_DISABLED == 0;
-            let pressed = enabled && item.itemState & ODS_SELECTED != 0;
-            let hover = enabled && GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) != 0;
-            let preset = self
-                .settings
-                .get()
-                .presets
-                .get(id.wrapping_sub(PRESET))
-                .copied();
-            let theme = Theme::OPTIONS.get(id.wrapping_sub(THEME_CHOICE)).copied();
-            let language = Language::OPTIONS
-                .get(id.wrapping_sub(LANGUAGE_CHOICE))
-                .copied();
-            let step = (STEP..STEP + self.steps.len()).contains(&id);
-            let chrome = (GEAR..=CLOSE).contains(&id);
-            let selected = preset.is_some() && self.selected.get() == Some(id.wrapping_sub(PRESET))
-                || theme.is_some_and(|value| value == self.draft_theme.get())
-                || language.is_some_and(|value| value == self.draft_language.get());
-            let primary = enabled && matches!(id, START | SAVE);
-            let (background, border, foreground) = if chrome {
-                let background = if hover || pressed {
-                    if id == CLOSE {
-                        colors.danger
-                    } else {
-                        colors.accent_bg
+            match hit {
+                MainHit::ChromePill => self.enter_pill_mode(),
+                MainHit::ChromeSettings => {
+                    self.settings_open.set(!self.settings_open.get());
+                    self.main_hover.set(None);
+                    self.main_focus.set(None);
+                    if self.settings_open.get() {
+                        self.autostart.set(autostart_enabled());
                     }
-                } else {
-                    colors.bg
-                };
-                let foreground = if id == CLOSE && (hover || pressed) && self.dark.get() {
-                    colors.bg
-                } else if id == CLOSE && (hover || pressed) {
-                    WHITE
-                } else {
-                    colors.text
-                };
-                (background, background, foreground)
-            } else if !enabled {
-                (colors.subdued, colors.border, colors.disabled)
-            } else if primary {
-                let background = if hover || pressed {
-                    colors.accent_hover
-                } else {
-                    colors.accent
-                };
-                (background, background, colors.on_accent)
-            } else if selected || pressed {
-                (colors.accent_bg, colors.accent, colors.accent)
-            } else if hover || step {
-                (
-                    if hover {
-                        colors.accent_bg
+                    self.repaint_all();
+                }
+                MainHit::ChromeMinimize => self.hide_to_tray(),
+                MainHit::ChromeClose => self.close_main(),
+                MainHit::RingAdd | MainHit::StepPlus => self.adjust_minutes(15),
+                MainHit::StepMinus => self.adjust_minutes(-15),
+                MainHit::ModeDisplay => self.set_wake_mode(WakeMode::DisplayAndSystem),
+                MainHit::ModeSystem => self.set_wake_mode(WakeMode::SystemOnly),
+                MainHit::Chip(i) => self.select_preset(PRESET_CHIPS[i]),
+                MainHit::PrimaryAction => self.toggle_start_pause(),
+                MainHit::ResetAction => self.stop_reset(),
+                MainHit::ThemeSeg(i) => self.set_theme(Theme::OPTIONS[i]),
+                MainHit::LangSeg(i) => self.set_language(Language::OPTIONS[i]),
+                MainHit::ToggleNotify => {
+                    let mut s = self.settings.get();
+                    s.notify_on_finish = !s.notify_on_finish;
+                    self.settings.set(s);
+                    let _ = s.save();
+                    self.repaint_all();
+                }
+                MainHit::ToggleSound => {
+                    let mut s = self.settings.get();
+                    s.sound_on_finish = !s.sound_on_finish;
+                    self.settings.set(s);
+                    let _ = s.save();
+                    self.repaint_all();
+                }
+                MainHit::ToggleAutostart => {
+                    let next = !self.autostart.get();
+                    if set_autostart(next) {
+                        self.autostart.set(next);
                     } else {
-                        colors.subdued
-                    },
-                    colors.border,
-                    if hover { colors.accent } else { colors.text },
-                )
-            } else {
-                (colors.surface, colors.border, colors.text)
+                        self.autostart.set(autostart_enabled());
+                    }
+                    self.repaint_all();
+                }
+            }
+        }
+    }
+
+    unsafe fn focus_order(&self) -> Vec<MainHit> {
+        if self.settings_open.get() {
+            vec![
+                MainHit::ThemeSeg(0),
+                MainHit::ThemeSeg(1),
+                MainHit::ThemeSeg(2),
+                MainHit::LangSeg(0),
+                MainHit::LangSeg(1),
+                MainHit::ToggleNotify,
+                MainHit::ToggleSound,
+                MainHit::ToggleAutostart,
+                MainHit::ChromeSettings,
+            ]
+        } else {
+            let mut items = vec![
+                MainHit::PrimaryAction,
+                MainHit::ModeDisplay,
+                MainHit::ModeSystem,
+                MainHit::Chip(0),
+                MainHit::Chip(1),
+                MainHit::Chip(2),
+                MainHit::Chip(3),
+                MainHit::Chip(4),
+                MainHit::StepMinus,
+                MainHit::StepPlus,
+            ];
+            if matches!(self.state.get(), RunState::Running | RunState::Paused) {
+                items.insert(1, MainHit::ResetAction);
+            }
+            items.extend([MainHit::ChromePill, MainHit::ChromeSettings]);
+            items
+        }
+    }
+
+    // ---- Painting Fluent Main Window ----
+
+    unsafe fn paint_main(&self, hwnd: HWND) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let w = self.px(MAIN_W);
+            let h = self.px(MAIN_H);
+            paint_buffered(dc, w, h, self.dpi.get(), |p| {
+                let pal = self.palette();
+                let fonts = self.fonts.borrow();
+                p.fill_solid_bg(w, h, pal.card);
+                if !self.main_has_dwm.get() {
+                    p.stroke_round(RectI::new(0, 0, w, h), p.pf(14.0), pal.border, 255, 1.0);
+                }
+                self.draw_titlebar(p, pal, &fonts);
+                if self.settings_open.get() {
+                    self.draw_settings_view(p, pal, &fonts);
+                } else {
+                    self.draw_timer_view(p, pal, &fonts);
+                }
+            });
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn draw_titlebar(&self, p: &Painter, pal: &Palette, fonts: &Fonts) {
+        let lang = self.language();
+        p.draw_title_badge(self.r(15, 10, 22, 22));
+        p.text(fonts.semi, pal.text, self.r(41, 0, 82, 42), TITLE, DT_LEFT);
+
+        // Live status badge pill
+        let (badge_text, fill_col, fill_a, brd_col, brd_a, txt_col, dot_col) =
+            match self.state.get() {
+                RunState::Running => (
+                    lang.text("Keeping Awake", "Uyanık Tutuluyor"),
+                    pal.cyan,
+                    38,
+                    pal.cyan,
+                    140,
+                    pal.text,
+                    Some(if self.pulse_bright.get() {
+                        pal.cyan_bright
+                    } else {
+                        pal.cyan
+                    }),
+                ),
+                RunState::Paused => (
+                    lang.text("Paused", "Duraklatıldı"),
+                    pal.amber,
+                    38,
+                    pal.amber,
+                    140,
+                    pal.text,
+                    Some(pal.amber),
+                ),
+                RunState::Finished => (
+                    lang.text("Time's up", "Süre Doldu"),
+                    pal.cyan,
+                    24,
+                    pal.border,
+                    220,
+                    pal.text,
+                    None,
+                ),
+                RunState::Idle => (
+                    lang.text("Ready", "Hazır"),
+                    pal.well,
+                    255,
+                    pal.subtle_border,
+                    255,
+                    pal.muted,
+                    None,
+                ),
             };
-            fill(dc, &r, if step { colors.surface } else { colors.bg });
 
-            let cx = (r.left + r.right) / 2;
-            let cy = (r.top + r.bottom) / 2;
-            if let Some(graphics) = Canvas::new(dc) {
-                let radius = self.px(if chrome || step { 8 } else { 11 });
-                graphics.round(
-                    r,
-                    radius,
-                    if focused && !primary {
-                        colors.accent
-                    } else {
-                        border
-                    },
-                );
-                let mut inside = r;
-                let inset = self.px(if focused && !primary { 2 } else { 1 });
-                InflateRect(&mut inside, -inset, -inset);
-                graphics.round(inside, radius - inset, background);
-                let center_point = |a, b| Point {
-                    X: cx + self.px(a),
-                    Y: cy + self.px(b),
+        let dot_extra = if dot_col.is_some() { self.px(11) } else { 0 };
+        let text_w = p.measure_text(fonts.xs_semi, badge_text);
+        let pill_w = (text_w + self.px(15) + dot_extra).min(self.px(126));
+        let badge_r = RectI::new(self.px(116), self.px(11), pill_w, self.px(20));
+        p.card(
+            badge_r,
+            p.pf(10.0),
+            fill_col,
+            fill_a,
+            brd_col,
+            brd_a,
+            1.0,
+        );
+        if let Some(dc) = dot_col {
+            p.fill_circle(
+                badge_r.x as f32 + p.pf(9.5),
+                badge_r.cy() as f32,
+                p.pf(3.2),
+                dc,
+                255,
+            );
+            p.text(
+                fonts.xs_semi,
+                txt_col,
+                RectI::new(
+                    badge_r.x + self.px(16),
+                    badge_r.y,
+                    badge_r.w - self.px(19),
+                    badge_r.h,
+                ),
+                badge_text,
+                DT_LEFT,
+            );
+        } else {
+            p.text(fonts.xs_semi, txt_col, badge_r, badge_text, DT_CENTER);
+        }
+
+        // Right chrome buttons: Mini Pill, Settings/Back, Minimize, Close
+        for (rect, hit) in self.chrome_rects() {
+            let hovered = self.main_hover.get() == Some(hit);
+            let focused = self.main_focus.get() == Some(hit);
+            if hovered {
+                let bg = if hit == MainHit::ChromeClose {
+                    pal.danger
+                } else {
+                    pal.elevated
                 };
-                if preset.is_some() || theme.is_some() || language.is_some() {
-                    let x = r.right - self.px(if preset.is_some() { 23 } else { 14 });
-                    let d = self.px(if preset.is_some() { 7 } else { 6 });
-                    let mark = RECT {
-                        left: x - d,
-                        top: cy - d,
-                        right: x + d,
-                        bottom: cy + d,
-                    };
-                    graphics.round(
-                        mark,
-                        d,
-                        if selected && enabled {
-                            colors.accent
-                        } else {
-                            colors.border
-                        },
-                    );
-                    if selected && enabled {
-                        let points = [(-3, 0), (-1, 2), (3, -2)].map(|(a, b)| Point {
-                            X: x + self.px(a),
-                            Y: cy + self.px(b),
-                        });
-                        graphics.lines(&points, colors.on_accent, self.px(1));
+                p.fill_round(rect, p.pf(6.0), bg, 255);
+            }
+            if focused {
+                p.stroke_round(rect, p.pf(6.0), pal.cyan, 220, p.pf(1.4));
+            }
+            let fg = if hovered && hit == MainHit::ChromeClose {
+                canvas::rgb(255, 255, 255)
+            } else if hovered || (hit == MainHit::ChromeSettings && self.settings_open.get()) {
+                pal.text
+            } else {
+                pal.muted
+            };
+            let cx = rect.cx() as f32;
+            let cy = rect.cy() as f32;
+            match hit {
+                MainHit::ChromePill => p.draw_pill_icon(cx, cy, p.pf(14.0), p.pf(8.0), fg),
+                MainHit::ChromeSettings if self.settings_open.get() => {
+                    p.draw_back_icon(cx, cy, p.pf(6.0), fg);
+                }
+                MainHit::ChromeSettings => p.draw_gear_icon(cx, cy, p.pf(6.5), fg),
+                MainHit::ChromeMinimize => {
+                    p.line(cx - p.pf(4.8), cy + p.pf(1.0), cx + p.pf(4.8), cy + p.pf(1.0), fg, 255, p.pf(1.6));
+                }
+                MainHit::ChromeClose => {
+                    let d = p.pf(4.2);
+                    p.line(cx - d, cy - d, cx + d, cy + d, fg, 255, p.pf(1.6));
+                    p.line(cx + d, cy - d, cx - d, cy + d, fg, 255, p.pf(1.6));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn draw_timer_view(&self, p: &Painter, pal: &Palette, fonts: &Fonts) {
+        let lang = self.language();
+        let s = self.settings.get();
+
+        // 1. Hero Card (Radial Ring + ETA + Aligned 3-Column Digital Clock)
+        let hero = self.r(16, 46, 336, 110);
+        let hero_border = match self.state.get() {
+            RunState::Running => (pal.cyan, 110u8),
+            RunState::Paused => (pal.amber, 110u8),
+            _ => (pal.subtle_border, 255u8),
+        };
+        p.card(
+            hero,
+            p.pf(14.0),
+            pal.well,
+            255,
+            hero_border.0,
+            hero_border.1,
+            1.0,
+        );
+
+        // Radial Progress Ring
+        let rcx = p.pf(66.0);
+        let rcy = p.pf(101.0);
+        let rad = p.pf(33.0);
+        let sw = p.pf(5.6);
+        p.arc(rcx, rcy, rad, 0.0, 360.0, pal.border, 190, sw);
+        let arc_color = match self.state.get() {
+            RunState::Paused => pal.amber,
+            RunState::Running => pal.cyan_bright,
+            _ => pal.cyan,
+        };
+        let sweep = (self.ring_visual.get() * 360.0).clamp(2.0, 360.0);
+        p.arc(rcx, rcy, rad, -90.0, sweep, arc_color, 255, sw);
+
+        if self.main_hover.get() == Some(MainHit::RingAdd) {
+            p.fill_circle(rcx, rcy, p.pf(25.0), pal.elevated, 200);
+        }
+        let ring_center_label = if self.main_hover.get() == Some(MainHit::RingAdd) {
+            lang.text("+15m", "+15dk").to_owned()
+        } else if self.state.get() == RunState::Running {
+            if self.indefinite.get() {
+                "∞".to_owned()
+            } else {
+                format!("{}%", (self.target_ring_fraction() * 100.0).round() as u32)
+            }
+        } else {
+            lang.text("+15m", "+15dk").to_owned()
+        };
+        p.text(
+            fonts.xs_semi,
+            pal.text,
+            self.r(38, 88, 56, 26),
+            &ring_center_label,
+            DT_CENTER,
+        );
+
+        // ETA / Status subline
+        let eta = self.eta_caption(lang, s.mode);
+        p.text(
+            fonts.xs,
+            pal.muted,
+            self.r(118, 58, 224, 18),
+            &eta,
+            DT_LEFT,
+        );
+
+        // Aligned 3-Column Digital Clock (`HH : MM : SS` + `Saat / Dk / Sn`)
+        let secs = self.shown_seconds.get();
+        let (hh, mm, ss) =
+            if self.indefinite.get() && matches!(self.state.get(), RunState::Idle | RunState::Finished)
+            {
+                ("--".to_owned(), "∞".to_owned(), "--".to_owned())
+            } else {
+                (
+                    format!("{:02}", secs / 3600),
+                    format!("{:02}", (secs / 60) % 60),
+                    format!("{:02}", secs % 60),
+                )
+            };
+
+        let col_hh = self.r(116, 79, 56, 38);
+        let sep_1 = self.r(172, 77, 14, 38);
+        let col_mm = self.r(186, 79, 56, 38);
+        let sep_2 = self.r(242, 77, 14, 38);
+        let col_ss = self.r(256, 79, 56, 38);
+
+        p.text(fonts.clock, pal.text, col_hh, &hh, DT_CENTER);
+        p.text(fonts.title, pal.muted, sep_1, ":", DT_CENTER);
+        p.text(fonts.clock, pal.text, col_mm, &mm, DT_CENTER);
+        p.text(fonts.title, pal.muted, sep_2, ":", DT_CENTER);
+        p.text(fonts.clock, pal.text, col_ss, &ss, DT_CENTER);
+
+        p.text(
+            fonts.xs,
+            pal.muted,
+            self.r(116, 120, 56, 18),
+            lang.text("Hours", "Saat"),
+            DT_CENTER,
+        );
+        p.text(
+            fonts.xs,
+            pal.muted,
+            self.r(186, 120, 56, 18),
+            lang.text("Min", "Dk"),
+            DT_CENTER,
+        );
+        p.text(
+            fonts.xs,
+            pal.muted,
+            self.r(256, 120, 56, 18),
+            lang.text("Sec", "Sn"),
+            DT_CENTER,
+        );
+
+        // 2. Power Mode Segmented Control (`Ekran + Sistem Açık` | `Sadece Uyku Engeli`)
+        let seg_outer = self.r(16, 166, 336, 38);
+        p.card(seg_outer, p.pf(11.0), pal.well, 255, pal.subtle_border, 255, 1.0);
+
+        for (hit, active, rect, label, is_sun) in [
+            (
+                MainHit::ModeDisplay,
+                s.mode == WakeMode::DisplayAndSystem,
+                self.r(20, 170, 162, 30),
+                lang.text("Display + System", "Ekran + Sistem Açık"),
+                true,
+            ),
+            (
+                MainHit::ModeSystem,
+                s.mode == WakeMode::SystemOnly,
+                self.r(186, 170, 162, 30),
+                lang.text("Sleep Block Only", "Sadece Uyku Engeli"),
+                false,
+            ),
+        ] {
+            let hovered = self.main_hover.get() == Some(hit);
+            let focused = self.main_focus.get() == Some(hit);
+            if active {
+                p.card(
+                    rect,
+                    p.pf(8.0),
+                    pal.elevated,
+                    255,
+                    if focused { pal.cyan } else { pal.border },
+                    255,
+                    1.0,
+                );
+            } else if hovered {
+                p.fill_round(rect, p.pf(8.0), pal.elevated, 110);
+            }
+            if focused && !active {
+                p.stroke_round(rect, p.pf(8.0), pal.cyan, 200, 1.0);
+            }
+            let fg = if active || hovered { pal.text } else { pal.muted };
+            let icon_col = if active {
+                if is_sun { pal.amber } else { pal.cyan_bright }
+            } else {
+                fg
+            };
+            let icx = rect.x as f32 + p.pf(15.0);
+            let icy = rect.cy() as f32;
+            if is_sun {
+                p.draw_sun_icon(icx, icy, p.pf(5.5), icon_col);
+            } else {
+                p.draw_moon_icon(icx, icy, p.pf(5.5), icon_col);
+            }
+            p.text(
+                if active { fonts.xs_semi } else { fonts.xs },
+                fg,
+                RectI::new(rect.x + self.px(25), rect.y, rect.w - self.px(29), rect.h),
+                label,
+                DT_LEFT,
+            );
+        }
+
+        // 3. Quick Duration Chips + `−15` / `+15` Steppers
+        for (i, rect) in self.chip_rects().into_iter().enumerate() {
+            let mins = PRESET_CHIPS[i];
+            let hit = MainHit::Chip(i);
+            let selected = if mins == 0 {
+                self.indefinite.get()
+            } else {
+                !self.indefinite.get()
+                    && matches!(self.state.get(), RunState::Idle | RunState::Finished)
+                    && self.selected_minutes.get() == mins
+            };
+            let hovered = self.main_hover.get() == Some(hit);
+            let focused = self.main_focus.get() == Some(hit);
+            if selected {
+                p.card(rect, p.pf(8.0), pal.cyan, 38, pal.cyan, 220, p.pf(1.2));
+            } else {
+                p.card(
+                    rect,
+                    p.pf(8.0),
+                    if hovered { pal.elevated } else { pal.well },
+                    255,
+                    if focused {
+                        pal.cyan
+                    } else if hovered {
+                        pal.border
                     } else {
-                        let mut inner = mark;
-                        InflateRect(&mut inner, -self.px(1), -self.px(1));
-                        graphics.round(inner, self.px(6), background);
-                    }
-                } else if step {
-                    graphics.lines(
-                        &[center_point(-5, 0), center_point(5, 0)],
-                        foreground,
-                        self.px(2),
-                    );
-                    if !(id - STEP).is_multiple_of(2) {
-                        graphics.lines(
-                            &[center_point(0, -5), center_point(0, 5)],
-                            foreground,
-                            self.px(2),
-                        );
-                    }
-                } else if chrome {
-                    self.draw_chrome(&graphics, id, cx, cy, foreground);
-                } else if matches!(id, START | PAUSE | STOP) {
-                    let icon = |x, y| center_point(x - 36, y);
-                    if id == START {
-                        graphics.lines(
-                            &[icon(0, -6), icon(0, 6), icon(9, 0), icon(0, -6)],
-                            foreground,
-                            self.px(2),
-                        );
-                    } else if id == PAUSE {
-                        graphics.lines(&[icon(2, -5), icon(2, 5)], foreground, self.px(2));
-                        graphics.lines(&[icon(8, -5), icon(8, 5)], foreground, self.px(2));
-                    } else {
-                        graphics.lines(
-                            &[
-                                icon(0, -5),
-                                icon(9, -5),
-                                icon(9, 5),
-                                icon(0, 5),
-                                icon(0, -5),
-                            ],
-                            foreground,
-                            self.px(2),
-                        );
-                    }
+                        pal.subtle_border
+                    },
+                    255,
+                    1.0,
+                );
+            }
+            let label = if mins == 0 {
+                lang.text("∞ Endless", "∞ Süresiz").to_owned()
+            } else {
+                chip_label(mins, lang)
+            };
+            let fg = if selected || hovered { pal.text } else { pal.muted };
+            p.text(
+                if selected { fonts.xs_semi } else { fonts.xs },
+                fg,
+                rect,
+                &label,
+                DT_CENTER,
+            );
+        }
+
+        for (rect, hit, txt) in [
+            (self.r(282, 214, 33, 32), MainHit::StepMinus, "−15"),
+            (self.r(319, 214, 33, 32), MainHit::StepPlus, "+15"),
+        ] {
+            let hovered = self.main_hover.get() == Some(hit);
+            let focused = self.main_focus.get() == Some(hit);
+            p.card(
+                rect,
+                p.pf(8.0),
+                if hovered { pal.elevated } else { pal.well },
+                255,
+                if focused {
+                    pal.cyan
+                } else if hovered {
+                    pal.border
+                } else {
+                    pal.subtle_border
+                },
+                255,
+                1.0,
+            );
+            p.text(
+                fonts.mono_sm,
+                if hovered { pal.text } else { pal.muted },
+                rect,
+                txt,
+                DT_CENTER,
+            );
+        }
+
+        // 4. Contextual Hint Bar
+        let hint = match self.state.get() {
+            RunState::Running => lang.text(
+                "Closes to system tray while active · Scroll wheel adjusts time",
+                "Aktifken kapatınca tepsiye küçülür · Tekerlek süreyi ayarlar",
+            ),
+            RunState::Paused => lang.text(
+                "Timer paused · Automatic sleep is currently allowed",
+                "Sayaç duraklatıldı · Otomatik uyku şu an serbest",
+            ),
+            RunState::Finished => lang.text(
+                "Timer completed · Ready to start a new session",
+                "Süre tamamlandı · Yeni oturum başlatmaya hazır",
+            ),
+            RunState::Idle => lang.text(
+                "Scroll mouse wheel over clock or ring for 5-min steps",
+                "Saat veya halka üzerinde fare tekerleği 5'er dk ayarlar",
+            ),
+        };
+        p.text(fonts.xs, pal.muted, self.r(18, 256, 332, 20), hint, DT_LEFT);
+
+        // 5. Primary Action Bar (`▶ Başlat / ⏸ Duraklat` + `⏹ Sıfırla`)
+        let primary_rect = self.r(16, 288, 238, 46);
+        let p_hover = self.main_hover.get() == Some(MainHit::PrimaryAction);
+        let p_focus = self.main_focus.get() == Some(MainHit::PrimaryAction);
+        let is_running = self.state.get() == RunState::Running;
+        let p_bg = if is_running {
+            if p_hover { pal.amber_hover } else { pal.amber }
+        } else if p_hover {
+            pal.cyan_hover
+        } else {
+            pal.cyan_bright
+        };
+        p.fill_round(primary_rect, p.pf(12.0), p_bg, 255);
+        if p_focus {
+            p.stroke_round(primary_rect.inset(self.px(2)), p.pf(10.0), pal.on_bright, 180, p.pf(1.5));
+        }
+
+        let p_label = match self.state.get() {
+            RunState::Running => lang.text("Pause", "Duraklat"),
+            RunState::Paused => lang.text("Resume", "Devam Et"),
+            RunState::Idle | RunState::Finished => {
+                lang.text("Start Keep-Awake", "Uyanık Tutmayı Başlat")
+            }
+        };
+        let label_w = p.measure_text(fonts.semi, p_label);
+        let group_w = self.px(16) + label_w;
+        let start_x = primary_rect.cx() - group_w / 2;
+        if is_running {
+            p.draw_pause_icon(
+                start_x as f32 + p.pf(5.0),
+                primary_rect.cy() as f32,
+                p.pf(5.2),
+                pal.on_bright,
+            );
+        } else {
+            p.draw_play_icon(
+                start_x as f32 + p.pf(5.0),
+                primary_rect.cy() as f32,
+                p.pf(5.5),
+                pal.on_bright,
+            );
+        }
+        p.text(
+            fonts.semi,
+            pal.on_bright,
+            RectI::new(
+                start_x + self.px(15),
+                primary_rect.y,
+                label_w + self.px(6),
+                primary_rect.h,
+            ),
+            p_label,
+            DT_LEFT,
+        );
+
+        let reset_rect = self.r(262, 288, 90, 46);
+        let can_reset = matches!(self.state.get(), RunState::Running | RunState::Paused);
+        let r_hover = can_reset && self.main_hover.get() == Some(MainHit::ResetAction);
+        let r_focus = can_reset && self.main_focus.get() == Some(MainHit::ResetAction);
+        p.card(
+            reset_rect,
+            p.pf(12.0),
+            if r_hover { pal.elevated } else { pal.well },
+            255,
+            if r_focus {
+                pal.cyan
+            } else if r_hover {
+                pal.border
+            } else {
+                pal.subtle_border
+            },
+            255,
+            1.0,
+        );
+        let r_fg = if !can_reset {
+            pal.disabled
+        } else if r_hover {
+            pal.text
+        } else {
+            pal.muted
+        };
+        let r_label = lang.text("Reset", "Sıfırla");
+        let rw = p.measure_text(fonts.body, r_label);
+        let rx = reset_rect.cx() - (self.px(13) + rw) / 2;
+        p.draw_stop_icon(rx as f32 + p.pf(4.0), reset_rect.cy() as f32, p.pf(4.4), r_fg);
+        p.text(
+            fonts.body,
+            r_fg,
+            RectI::new(rx + self.px(13), reset_rect.y, rw + self.px(6), reset_rect.h),
+            r_label,
+            DT_LEFT,
+        );
+    }
+
+    fn draw_settings_view(&self, p: &Painter, pal: &Palette, fonts: &Fonts) {
+        let lang = self.language();
+        let s = self.settings.get();
+
+        p.text(
+            fonts.title,
+            pal.text,
+            self.r(18, 46, 220, 26),
+            lang.text("Settings", "Ayarlar"),
+            DT_LEFT,
+        );
+
+        // Theme Row
+        p.text(
+            fonts.body,
+            pal.text,
+            self.r(18, 79, 104, 34),
+            lang.text("Theme", "Tema"),
+            DT_LEFT,
+        );
+        p.card(self.r(124, 79, 228, 34), p.pf(10.0), pal.well, 255, pal.subtle_border, 255, 1.0);
+        for (i, opt) in Theme::OPTIONS.into_iter().enumerate() {
+            let rect = self.theme_seg_rect(i);
+            let active = s.theme == opt;
+            let hovered = self.main_hover.get() == Some(MainHit::ThemeSeg(i));
+            let focused = self.main_focus.get() == Some(MainHit::ThemeSeg(i));
+            if active {
+                p.card(
+                    rect,
+                    p.pf(7.0),
+                    pal.elevated,
+                    255,
+                    if focused { pal.cyan } else { pal.border },
+                    255,
+                    1.0,
+                );
+            } else if hovered {
+                p.fill_round(rect, p.pf(7.0), pal.elevated, 110);
+            }
+            p.text(
+                if active { fonts.xs_semi } else { fonts.xs },
+                if active || hovered { pal.text } else { pal.muted },
+                rect,
+                opt.label(lang),
+                DT_CENTER,
+            );
+        }
+
+        // Language Row
+        p.text(
+            fonts.body,
+            pal.text,
+            self.r(18, 125, 104, 34),
+            lang.text("Language", "Dil"),
+            DT_LEFT,
+        );
+        p.card(self.r(124, 125, 228, 34), p.pf(10.0), pal.well, 255, pal.subtle_border, 255, 1.0);
+        for (i, opt) in Language::OPTIONS.into_iter().enumerate() {
+            let rect = self.lang_seg_rect(i);
+            let active = s.language == opt;
+            let hovered = self.main_hover.get() == Some(MainHit::LangSeg(i));
+            let focused = self.main_focus.get() == Some(MainHit::LangSeg(i));
+            if active {
+                p.card(
+                    rect,
+                    p.pf(7.0),
+                    pal.elevated,
+                    255,
+                    if focused { pal.cyan } else { pal.border },
+                    255,
+                    1.0,
+                );
+            } else if hovered {
+                p.fill_round(rect, p.pf(7.0), pal.elevated, 110);
+            }
+            p.text(
+                if active { fonts.xs_semi } else { fonts.xs },
+                if active || hovered { pal.text } else { pal.muted },
+                rect,
+                opt.label(),
+                DT_CENTER,
+            );
+        }
+
+        p.hline(self.px(18), self.px(169), self.px(332), pal.subtle_border);
+
+        // Toggle Rows
+        for (y, hit, enabled, title) in [
+            (
+                178,
+                MainHit::ToggleNotify,
+                s.notify_on_finish,
+                lang.text("Tray notification when timer ends", "Süre dolduğunda tepsi bildirimi"),
+            ),
+            (
+                228,
+                MainHit::ToggleSound,
+                s.sound_on_finish,
+                lang.text("Gentle chime when timer ends", "Süre dolduğunda uyarı sesi"),
+            ),
+            (
+                278,
+                MainHit::ToggleAutostart,
+                self.autostart.get(),
+                lang.text("Launch WakeTimer at Windows startup", "Windows açılışında otomatik başlat"),
+            ),
+        ] {
+            let card = self.r(16, y, 336, 44);
+            let hovered = self.main_hover.get() == Some(hit);
+            let focused = self.main_focus.get() == Some(hit);
+            p.card(
+                card,
+                p.pf(11.0),
+                if hovered { pal.elevated } else { pal.well },
+                255,
+                if focused {
+                    pal.cyan
+                } else if hovered {
+                    pal.border
+                } else {
+                    pal.subtle_border
+                },
+                255,
+                1.0,
+            );
+            p.text(
+                fonts.body,
+                pal.text,
+                self.r(28, y, 266, 44),
+                title,
+                DT_LEFT,
+            );
+            // Switch pill
+            let sw = self.r(302, y + 11, 38, 22);
+            if enabled {
+                p.fill_round(sw, p.pf(11.0), pal.cyan_bright, 255);
+                p.fill_circle(
+                    (sw.right() - self.px(11)) as f32,
+                    sw.cy() as f32,
+                    p.pf(7.5),
+                    pal.on_bright,
+                    255,
+                );
+            } else {
+                p.card(sw, p.pf(11.0), pal.card, 255, pal.border, 255, 1.0);
+                p.fill_circle(
+                    (sw.x + self.px(11)) as f32,
+                    sw.cy() as f32,
+                    p.pf(6.5),
+                    pal.muted,
+                    255,
+                );
+            }
+        }
+
+        p.text(
+            fonts.xs,
+            pal.muted,
+            self.r(18, 326, 332, 20),
+            lang.text(
+                "WakeTimer v2.0 · Changes save automatically",
+                "WakeTimer v2.0 · Değişiklikler otomatik kaydedilir",
+            ),
+            DT_CENTER,
+        );
+    }
+
+    pub fn eta_caption(&self, lang: Language, mode: WakeMode) -> String {
+        let mode_str = mode.short_label(lang);
+        match self.state.get() {
+            RunState::Paused => lang
+                .text(
+                    "Paused · Automatic sleep allowed",
+                    "Duraklatıldı · Otomatik uyku serbest",
+                )
+                .to_owned(),
+            RunState::Running if self.indefinite.get() => format!(
+                "{} · {mode_str}",
+                lang.text("Endless active", "Süresiz aktif")
+            ),
+            RunState::Running => {
+                let eta = end_clock_str(self.shown_seconds.get());
+                match lang {
+                    Language::Turkish => format!("{eta}'e kadar açık · {mode_str}"),
+                    Language::English => format!("Awake until {eta} · {mode_str}"),
                 }
             }
-
-            if let Some((hours, minutes)) = preset {
-                let n = if hours == 0 { minutes } else { hours };
-                let hour = if hours == 1 {
-                    lang.text("hour", "saat")
-                } else {
-                    lang.text("hours", "saat")
-                };
-                let label = match (hours, minutes) {
-                    (0, 1) => lang.text("minute", "dakika").to_owned(),
-                    (0, _) => lang.text("minutes", "dakika").to_owned(),
-                    (_, 0) => hour.to_owned(),
-                    (h, m) if h >= 10 || lang == Language::English => {
-                        format!("{hour} {m} {}", lang.text("min", "dk"))
-                    }
-                    (_, m) => format!("{hour} {m} dakika"),
-                };
-                let shift = if n < 10 { 33 } else { 46 };
-                draw_text(
-                    dc,
-                    self.fonts.number,
-                    foreground,
-                    self.rect(13, 0, shift - 13, 46),
-                    &n.to_string(),
-                    DT_LEFT,
-                );
-                let caption_color = if enabled && !selected {
-                    colors.muted
-                } else {
-                    foreground
-                };
-                draw_text(
-                    dc,
-                    self.fonts.body,
-                    caption_color,
-                    self.rect(shift, 1, 129 - shift, 46),
-                    &label,
-                    DT_LEFT,
-                );
-            } else if let Some(label) = theme
-                .map(|theme| theme.label(lang))
-                .or_else(|| language.map(Language::label))
-            {
-                draw_text(
-                    dc,
-                    self.fonts.body,
-                    foreground,
-                    self.rect(12, 0, 64, 42),
-                    label,
-                    DT_LEFT,
-                );
-            } else if !step && !chrome {
-                let (text, shift) = match id {
-                    START => (self.start_label(lang), self.px(9)),
-                    PAUSE => (lang.text("Pause", "Duraklat"), self.px(9)),
-                    STOP => (lang.text("Stop", "Durdur"), self.px(9)),
-                    SAVE => (lang.text("Save settings", "Ayarları kaydet"), 0),
-                    _ => (lang.text("Use custom duration", "Özel süreyi seç"), 0),
-                };
-                draw_text(
-                    dc,
-                    self.fonts.medium,
-                    foreground,
-                    RECT {
-                        left: r.left + shift,
-                        right: r.right + shift,
-                        ..r
-                    },
-                    text,
-                    DT_CENTER,
-                );
-            }
-            if focused && primary {
-                let mut rect = r;
-                InflateRect(&mut rect, -self.px(6), -self.px(6));
-                DrawFocusRect(dc, &rect);
-            }
-        }
-    }
-
-    fn draw_chrome(&self, graphics: &Canvas, id: usize, cx: i32, cy: i32, color: u32) {
-        let p = |x, y| Point {
-            X: cx + self.px(x),
-            Y: cy + self.px(y),
-        };
-        let stroke = self.px(2);
-        match id {
-            CLOSE => {
-                graphics.lines(&[p(-5, -5), p(5, 5)], color, stroke);
-                graphics.lines(&[p(5, -5), p(-5, 5)], color, stroke);
-            }
-            MINIMIZE => graphics.lines(&[p(-6, 2), p(6, 2)], color, stroke),
-            GEAR if self.settings_open.get() => {
-                graphics.lines(&[p(5, 0), p(-6, 0), p(-1, -5)], color, stroke);
-                graphics.lines(&[p(-6, 0), p(-1, 5)], color, stroke);
-            }
-            GEAR => {
-                let gear: [Point; 33] = std::array::from_fn(|i| {
-                    let angle = (i as f32) * std::f32::consts::TAU / 32.0;
-                    let radius = self.px(if matches!(i % 4, 0 | 1) { 8 } else { 6 }) as f32;
-                    Point {
-                        X: cx + (angle.cos() * radius).round() as i32,
-                        Y: cy + (angle.sin() * radius).round() as i32,
-                    }
-                });
-                graphics.lines(&gear, color, self.px(1));
-                let d = self.px(3);
-                graphics.arc(
-                    RECT {
-                        left: cx - d,
-                        top: cy - d,
-                        right: cx + d,
-                        bottom: cy + d,
-                    },
-                    color,
-                    self.px(1),
-                    360.0,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        unsafe {
-            for object in [
-                self.dark_brushes.bg,
-                self.dark_brushes.surface,
-                self.light_brushes.bg,
-                self.light_brushes.surface,
-                self.panel,
-                self.fonts.body,
-                self.fonts.medium,
-                self.fonts.title,
-                self.fonts.clock,
-                self.fonts.number,
-                self.fonts.small,
-            ] {
-                DeleteObject(object);
+            RunState::Idle | RunState::Finished if self.indefinite.get() => format!(
+                "{} · {mode_str}",
+                lang.text("Until stopped", "Kapatana kadar")
+            ),
+            RunState::Idle | RunState::Finished => {
+                let eta = end_clock_str(self.shown_seconds.get());
+                format!(
+                    "{}: ~{eta} · {mode_str}",
+                    lang.text("Ends", "Bitiş")
+                )
             }
         }
     }
 }
 
-unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
+fn end_clock_str(add_seconds: u64) -> String {
     unsafe {
-        let brush = CreateSolidBrush(color);
-        FillRect(dc, rect, brush);
-        DeleteObject(brush);
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        let cur_sec =
+            u64::from(st.wHour) * 3600 + u64::from(st.wMinute) * 60 + u64::from(st.wSecond);
+        let end_total = (cur_sec + add_seconds) % 86_400;
+        let eh = end_total / 3600;
+        let em = (end_total / 60) % 60;
+        format!("{eh:02}:{em:02}")
     }
 }
 
-unsafe fn round_window(hwnd: HWND, width: i32, height: i32, dpi: i32) {
-    unsafe {
-        let diameter = 2 * scale_px(WINDOW_CORNER_RADIUS, dpi);
-        let region = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
-        if !region.is_null() && SetWindowRgn(hwnd, region, IsWindowVisible(hwnd)) == 0 {
-            DeleteObject(region);
-        }
-    }
-}
-
-unsafe fn draw_text(dc: HDC, font: HFONT, color: u32, mut rect: RECT, text: &str, align: u32) {
-    unsafe {
-        let old_font = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, color);
-        let mut text = wide(text);
-        DrawTextW(
-            dc,
-            text.as_mut_ptr(),
-            -1,
-            &mut rect,
-            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        SelectObject(dc, old_font);
-    }
-}
-
-struct Canvas(*mut GpGraphics);
-
-impl Canvas {
-    fn new(dc: HDC) -> Option<Self> {
-        unsafe {
-            let mut graphics = null_mut();
-            if GdipCreateFromHDC(dc, &mut graphics) != 0 {
-                return None;
-            }
-            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
-            Some(Self(graphics))
-        }
-    }
-
-    fn round(&self, rect: RECT, radius: i32, color: u32) {
-        unsafe {
-            let mut path = null_mut();
-            if GdipCreatePath(FillModeAlternate, &mut path) != 0 {
-                return;
-            }
-            let d = 2 * radius;
-            for (x, y, angle) in [
-                (rect.left, rect.top, 180.0),
-                (rect.right - d, rect.top, 270.0),
-                (rect.right - d, rect.bottom - d, 0.0),
-                (rect.left, rect.bottom - d, 90.0),
-            ] {
-                GdipAddPathArcI(path, x, y, d, d, angle, 90.0);
-            }
-            GdipClosePathFigure(path);
-            let mut brush = null_mut();
-            if GdipCreateSolidFill(argb(color), &mut brush) == 0 {
-                GdipFillPath(self.0, brush.cast(), path);
-                GdipDeleteBrush(brush.cast());
-            }
-            GdipDeletePath(path);
-        }
-    }
-
-    fn with_pen(&self, color: u32, width: i32, draw: impl FnOnce(*mut GpPen)) {
-        unsafe {
-            let mut pen = null_mut();
-            if GdipCreatePen1(argb(color), width as f32, UnitPixel, &mut pen) == 0 {
-                GdipSetPenStartCap(pen, LineCapRound);
-                GdipSetPenEndCap(pen, LineCapRound);
-                draw(pen);
-                GdipDeletePen(pen);
-            }
-        }
-    }
-
-    fn lines(&self, points: &[Point], color: u32, width: i32) {
-        self.with_pen(color, width, |pen| unsafe {
-            GdipDrawLinesI(self.0, pen, points.as_ptr(), points.len() as i32);
-        });
-    }
-
-    fn arc(&self, rect: RECT, color: u32, width: i32, sweep: f32) {
-        self.with_pen(color, width, |pen| unsafe {
-            GdipDrawArcI(
-                self.0,
-                pen,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                -90.0,
-                sweep,
-            );
-        });
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            GdipDeleteGraphics(self.0);
-        }
-    }
-}
-
-fn argb(color: u32) -> u32 {
-    0xff00_0000 | ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255)
-}
-
-unsafe extern "system" fn button_proc(
+unsafe extern "system" fn main_window_proc(
     hwnd: HWND,
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
-    _: usize,
-    _: usize,
 ) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_MOUSEMOVE if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 => {
-                let mut tracking = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                if TrackMouseEvent(&mut tracking) != 0 {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            }
-            WM_MOUSELEAVE | WM_ENABLE => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                InvalidateRect(hwnd, null(), 0);
-            }
-            _ => {}
-        }
-        DefSubclassProc(hwnd, msg, wp, lp)
-    }
-}
-
-unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_NCCALCSIZE && wp != 0 {
             return 0;
@@ -1652,8 +1572,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         let Some(app) = app else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
+
         match msg {
-            WM_PAINT => app.paint(hwnd),
+            WM_PAINT => app.paint_main(hwnd),
             WM_ERASEBKGND => return 1,
             WM_NCHITTEST => {
                 let mut pt = POINT {
@@ -1661,129 +1582,192 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     y: (lp >> 16) as i16 as i32,
                 };
                 ScreenToClient(hwnd, &mut pt);
-                if pt.y >= 0 && pt.y < app.px(44) && pt.x >= 0 && pt.x < app.px(420) {
+                if pt.y >= 0 && pt.y < app.px(42) && app.hit_test_main(pt.x, pt.y).is_none() {
                     return HTCAPTION as LRESULT;
                 }
                 return HTCLIENT as LRESULT;
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-                let child = lp as HWND;
-                let dc = wp as HDC;
-                let (colors, brushes) = app.palette();
-                let (brush, bg, fg) = if child == app.clock {
-                    (app.panel, PANEL, WHITE)
-                } else if child == app.status {
-                    (
-                        app.panel,
-                        PANEL,
-                        if app.deadline.get().is_some() {
-                            ON_PANEL_ACCENT
-                        } else {
-                            ON_PANEL
-                        },
-                    )
-                } else if child == app.settings_status {
-                    (brushes.bg, colors.bg, colors.danger)
-                } else if child == app.custom.hours
-                    || child == app.custom.minutes
-                    || msg == WM_CTLCOLOREDIT
-                {
-                    let foreground = if child == app.custom.hours || child == app.custom.minutes {
-                        if app.deadline.get().is_some() {
-                            colors.disabled
-                        } else {
-                            colors.text
-                        }
-                    } else {
-                        colors.text
-                    };
-                    (brushes.surface, colors.surface, foreground)
-                } else if GetWindowLongPtrW(child, GWLP_USERDATA) == 1 {
-                    (brushes.surface, colors.surface, colors.muted)
+            WM_SETCURSOR => {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let cursor = if app.hit_test_main(pt.x, pt.y).is_some() {
+                    IDC_HAND
                 } else {
-                    (brushes.bg, colors.bg, colors.text)
+                    IDC_ARROW
                 };
-                SetTextColor(dc, fg);
-                SetBkColor(dc, bg);
-                return brush as LRESULT;
-            }
-            WM_DRAWITEM => {
-                app.draw_button(&*(lp as *const DRAWITEMSTRUCT));
+                SetCursor(LoadCursorW(null_mut(), cursor));
                 return 1;
             }
-            WM_COMMAND => {
-                let id = wp & 0xffff;
-                let event = (wp >> 16) as u32;
-                if event == BN_CLICKED {
-                    match id {
-                        GEAR => app.toggle_settings(hwnd),
-                        MINIMIZE => app.hide_or_minimize(hwnd),
-                        CLOSE => app.close_window(hwnd),
-                        START if !app.settings_open.get() => app.start(hwnd),
-                        PAUSE if !app.settings_open.get() => app.pause(hwnd),
-                        STOP if !app.settings_open.get() => app.finish(hwnd, false),
-                        SAVE | USE_CUSTOM => app.save(hwnd, id == USE_CUSTOM),
-                        _ if (PRESET..PRESET + app.preset_buttons.len()).contains(&id)
-                            && !app.settings_open.get() =>
-                        {
-                            app.choose_preset(hwnd, id - PRESET)
-                        }
-                        _ if (STEP..STEP + app.steps.len()).contains(&id)
-                            && app.settings_open.get() =>
-                        {
-                            app.adjust_custom(id - STEP)
-                        }
-                        _ if (THEME_CHOICE..THEME_CHOICE + app.theme_buttons.len())
-                            .contains(&id)
-                            && app.settings_open.get() =>
-                        {
-                            app.draft_theme.set(Theme::OPTIONS[id - THEME_CHOICE]);
-                            app.refresh_theme(hwnd);
-                            for button in app.theme_buttons {
-                                InvalidateRect(button, null(), 0);
+            WM_MOUSEMOVE => {
+                if !app.main_tracking.get() {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme) != 0 {
+                        app.main_tracking.set(true);
+                    }
+                }
+                let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
+                let hit = app.hit_test_main(x, y);
+                if app.main_hover.replace(hit) != hit {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_MOUSELEAVE => {
+                app.main_tracking.set(false);
+                if app.main_hover.replace(None).is_some() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
+                let hit = app.hit_test_main(x, y);
+                app.main_pressed.set(hit);
+                if hit.is_some() {
+                    SetCapture(hwnd);
+                    app.main_focus.set(None);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            WM_LBUTTONUP => {
+                if app.main_pressed.get().is_some() {
+                    ReleaseCapture();
+                }
+                let pressed = app.main_pressed.replace(None);
+                let x = lp as i16 as i32;
+                let y = (lp >> 16) as i16 as i32;
+                let hit = app.hit_test_main(x, y);
+                if let (Some(p), Some(h)) = (pressed, hit) {
+                    if p == h {
+                        app.activate_main_hit(h);
+                    }
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+            WM_MOUSEWHEEL => {
+                if !app.settings_open.get() {
+                    let delta = ((wp >> 16) as i16) as i32;
+                    if delta != 0 {
+                        let mut pt = POINT {
+                            x: lp as i16 as i32,
+                            y: (lp >> 16) as i16 as i32,
+                        };
+                        ScreenToClient(hwnd, &mut pt);
+                        // Scroll over hours column = ±60m; elsewhere on window = ±5m
+                        let step = if app.r(116, 72, 60, 68).contains(pt.x, pt.y) {
+                            60
+                        } else {
+                            5
+                        };
+                        app.adjust_minutes(if delta > 0 { step } else { -step });
+                    }
+                }
+            }
+            WM_KEYDOWN => match wp as u32 {
+                0x1B => {
+                    // VK_ESCAPE
+                    if app.settings_open.get() {
+                        app.settings_open.set(false);
+                        app.main_focus.set(None);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                0x09 => {
+                    // VK_TAB
+                    let order = app.focus_order();
+                    if !order.is_empty() {
+                        let next = match app.main_focus.get() {
+                            Some(cur) => {
+                                let idx = order.iter().position(|&x| x == cur).unwrap_or(0);
+                                order[(idx + 1) % order.len()]
                             }
-                        }
-                        _ if (LANGUAGE_CHOICE..LANGUAGE_CHOICE + app.language_buttons.len())
-                            .contains(&id)
-                            && app.settings_open.get() =>
-                        {
-                            app.draft_language
-                                .set(Language::OPTIONS[id - LANGUAGE_CHOICE]);
-                            App::set_text(app.settings_status, "");
-                            app.refresh_language(hwnd);
-                        }
-                        _ => {}
+                            None => order[0],
+                        };
+                        app.main_focus.set(Some(next));
+                        InvalidateRect(hwnd, null(), 0);
                     }
-                } else if app.settings_open.get() {
-                    match event {
-                        EN_SETFOCUS | EN_KILLFOCUS => {
-                            InvalidateRect(hwnd, &app.rect(28, 229, 500, 263), 0);
-                        }
-                        EN_CHANGE => App::set_text(app.settings_status, ""),
-                        _ => {}
+                }
+                0x20 | 0x0D => {
+                    // VK_SPACE / VK_RETURN
+                    if let Some(focused) = app.main_focus.get() {
+                        app.activate_main_hit(focused);
+                    } else if !app.settings_open.get() {
+                        app.toggle_start_pause();
+                    }
+                }
+                0x26 | 0xBB | 0x6B if !app.settings_open.get() => {
+                    // Up / +
+                    app.adjust_minutes(5);
+                }
+                0x28 | 0xBD | 0x6D if !app.settings_open.get() => {
+                    // Down / -
+                    app.adjust_minutes(-5);
+                }
+                0x4D if !app.settings_open.get() => {
+                    // 'M' -> Mini Pill shortcut
+                    app.enter_pill_mode();
+                }
+                _ => {}
+            },
+            WM_DPICHANGED => {
+                let new_dpi = (wp & 0xffff) as i32;
+                if new_dpi > 0 && new_dpi != app.dpi.get() {
+                    app.dpi.set(new_dpi);
+                    *app.fonts.borrow_mut() = Fonts::new(new_dpi);
+                    app.tray.rebuild_icons();
+                    let suggested = *(lp as *const RECT);
+                    let w = app.px(MAIN_W);
+                    let h = app.px(MAIN_H);
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    app.refresh_theme(true);
+                    app.sync_tray();
+                }
+            }
+            WM_TIMER if wp == TICK_TIMER => app.tick(),
+            WM_TIMER if wp == ANIM_TIMER => app.step_anim(),
+            WM_CLOSE => app.close_main(),
+            WM_ACTIVATE_EXISTING => {
+                if app.pill_mode.get() {
+                    overlays::show_pill(app);
+                } else {
+                    app.show_main_window();
+                }
+            }
+            tray::CALLBACK => {
+                if let Some(ev) = app.tray.handle_event(wp, lp) {
+                    match ev {
+                        TrayEvent::OpenMain => app.show_main_window(),
+                        TrayEvent::ToggleFlyout(pt) => overlays::toggle_flyout(app, pt),
                     }
                 }
             }
-            WM_TIMER if wp == TIMER => app.tick(hwnd),
-            WM_CLOSE => app.close_window(hwnd),
-            tray::CALLBACK => app.tray_event(hwnd, wp, lp),
-            _ if msg == app.tray.taskbar_created && app.deadline.get().is_some() => {
-                app.tray
-                    .add(hwnd, app.seconds_shown.get(), app.settings.get().language);
-                if !app.tray.registered() && IsWindowVisible(hwnd) == 0 {
-                    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-                }
+            _ if msg == app.tray.taskbar_created => {
+                app.tray.rebuild_icons();
+                app.sync_tray();
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_ACTIVATE => {
-                app.refresh_theme(hwnd);
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                app.refresh_theme(false);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_DESTROY => {
                 app.tray.remove(hwnd);
-                if app.deadline.get().is_some() {
-                    KillTimer(hwnd, TIMER);
-                    SetThreadExecutionState(ES_CONTINUOUS);
-                }
+                KillTimer(hwnd, TICK_TIMER);
+                KillTimer(hwnd, ANIM_TIMER);
+                app.clear_power_request();
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -1794,18 +1778,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 fn main() {
     unsafe {
+        // Single-instance check: activate existing WakeTimer instance if already running
+        let mutex = CreateMutexW(null(), 0, w!("Local\\WakeTimer_SingleInstance_v2"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(MAIN_CLASS, null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_ACTIVATE_EXISTING, 0, 0);
+            }
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
+            return;
+        }
+
         let mut token = 0;
         let input = GdiplusStartupInput {
             GdiplusVersion: 1,
             ..zeroed()
         };
         let result = if GdiplusStartup(&mut token, &input, null_mut()) == 0 {
-            let result = run();
+            let res = run();
             GdiplusShutdown(token);
-            result
+            res
         } else {
             Err(())
         };
+
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+
         if result.is_err() {
             MessageBoxW(
                 null_mut(),
@@ -1819,55 +1821,53 @@ fn main() {
 
 unsafe fn run() -> Result<(), ()> {
     unsafe {
-        SetProcessDPIAware();
-        let dc = GetDC(null_mut());
-        let mut dpi = if dc.is_null() {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDPIAware();
+        }
+
+        let screen_dc = GetDC(null_mut());
+        let initial_dpi = if screen_dc.is_null() {
             96
         } else {
-            GetDeviceCaps(dc, LOGPIXELSX as i32).max(96)
+            GetDeviceCaps(screen_dc, LOGPIXELSX as i32).max(96)
         };
-        ReleaseDC(null_mut(), dc);
-        let mut work_area = RECT::default();
-        let has_work_area =
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work_area as *mut RECT).cast(), 0) != 0;
-        if has_work_area {
-            let available_width = work_area.right - work_area.left - 12;
-            let available_height = work_area.bottom - work_area.top - 12;
-            dpi = dpi
-                .min(available_width * 96 / WIDTH)
-                .min(available_height * 96 / SETTINGS_HEIGHT)
-                .max(48);
-        }
+        ReleaseDC(null_mut(), screen_dc);
 
         let instance = GetModuleHandleW(null());
         let icon = LoadIconW(instance, 101 as PCWSTR);
-        let class_name = w!("WakeTimerWindow");
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
+
+        let main_wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(main_window_proc),
             hInstance: instance,
             hIcon: icon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: class_name,
+            lpszClassName: MAIN_CLASS,
             ..zeroed()
         };
-        if RegisterClassW(&class) == 0 {
+        if RegisterClassW(&main_wc) == 0 {
             return Err(());
         }
+        overlays::register_classes(instance)?;
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let width = scale_px(WIDTH, dpi);
-        let height = scale_px(HOME_HEIGHT, dpi);
-        let (x, y) = if has_work_area {
+        let mut work = RECT::default();
+        let has_work =
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) != 0;
+        let width = scale_px(MAIN_W, initial_dpi);
+        let height = scale_px(MAIN_H, initial_dpi);
+        let (x, y) = if has_work {
             (
-                work_area.left + (work_area.right - work_area.left - width) / 2,
-                work_area.top + (work_area.bottom - work_area.top - height) / 2,
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
             )
         } else {
             (CW_USEDEFAULT, CW_USEDEFAULT)
         };
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
-            class_name,
+            0,
+            MAIN_CLASS,
             wide(TITLE).as_ptr(),
             style,
             x,
@@ -1883,87 +1883,85 @@ unsafe fn run() -> Result<(), ()> {
             return Err(());
         }
 
+        let win_dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let settings = Settings::load();
-        let mut app = Box::new(App {
-            scale: dpi,
-            icon,
-            fonts: Fonts {
-                body: font(dpi, 14, FW_NORMAL, "Segoe UI"),
-                medium: font(dpi, 17, FW_SEMIBOLD, "Segoe UI"),
-                title: font(dpi, 27, FW_BOLD, "Segoe UI"),
-                clock: font(dpi, 56, FW_NORMAL, "Bahnschrift"),
-                number: font(dpi, 23, FW_SEMIBOLD, "Segoe UI"),
-                small: font(dpi, 13, FW_NORMAL, "Segoe UI"),
-            },
-            dark_brushes: Brushes::new(&DARK),
-            light_brushes: Brushes::new(&LIGHT),
-            panel: CreateSolidBrush(PANEL),
-            clock: null_mut(),
-            status: null_mut(),
-            settings_status: null_mut(),
-            start: null_mut(),
-            pause_button: null_mut(),
-            stop: null_mut(),
-            gear: null_mut(),
-            use_custom: null_mut(),
-            preset_buttons: [null_mut(); DEFAULT_PRESETS.len()],
-            theme_buttons: [null_mut(); Theme::OPTIONS.len()],
-            language_buttons: [null_mut(); Language::OPTIONS.len()],
-            units: Vec::new(),
-            preset_fields: [Fields::EMPTY; DEFAULT_PRESETS.len()],
-            custom: Fields::EMPTY,
-            steps: [null_mut(); 4],
-            home_controls: Vec::new(),
-            settings_controls: Vec::new(),
+        let is_indef = settings.last_minutes == 0;
+        let sel_mins = if is_indef {
+            60
+        } else {
+            settings.last_minutes.clamp(1, MAX_MINUTES)
+        };
+        let init_secs = if is_indef { 0 } else { u64::from(sel_mins) * 60 };
+        let is_dark = settings.theme.is_dark();
+
+        let app = Box::new(App {
+            instance,
+            app_icon: icon,
+            main_hwnd: Cell::new(hwnd),
+            pill_hwnd: Cell::new(null_mut()),
+            flyout_hwnd: Cell::new(null_mut()),
+            dpi: Cell::new(win_dpi),
+            fonts: RefCell::new(Fonts::new(win_dpi)),
             settings: Cell::new(settings),
+            autostart: Cell::new(autostart_enabled()),
+            dark: Cell::new(is_dark),
+            main_has_dwm: Cell::new(false),
+            flyout_has_dwm: Cell::new(false),
             settings_open: Cell::new(false),
-            draft_theme: Cell::new(settings.theme),
-            draft_language: Cell::new(settings.language),
-            dark: Cell::new(settings.theme.is_dark()),
-            deadline: Cell::new(None),
-            paused_ms: Cell::new(None),
-            current_status: Cell::new(Status::Ready),
-            tray: tray::Tray::new(instance),
-            total_seconds: Cell::new(0),
-            selected: Cell::new(Some(0)),
-            selected_duration: Cell::new(settings.presets[0]),
-            seconds_shown: Cell::new(0),
+            pill_mode: Cell::new(false),
+            state: Cell::new(RunState::Idle),
+            indefinite: Cell::new(is_indef),
+            selected_minutes: Cell::new(sel_mins),
+            total_ms: Cell::new(u64::from(sel_mins) * 60_000),
+            deadline_ms: Cell::new(0),
+            started_ms: Cell::new(0),
+            paused_ms: Cell::new(0),
+            shown_seconds: Cell::new(init_secs),
+            ring_visual: Cell::new(1.0),
+            pulse_bright: Cell::new(true),
+            main_hover: Cell::new(None),
+            main_pressed: Cell::new(None),
+            main_focus: Cell::new(None),
+            main_tracking: Cell::new(false),
+            pill_hover: Cell::new(None),
+            pill_tracking: Cell::new(false),
+            flyout_hover: Cell::new(None),
+            flyout_pressed: Cell::new(None),
+            flyout_tracking: Cell::new(false),
+            flyout_closed_at: Cell::new(0),
+            tray: Tray::new(),
         });
-        app.build_controls(hwnd);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*app as *const App as isize);
+
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*app as *const App) as isize);
+
+        let final_w = app.px(MAIN_W);
+        let final_h = app.px(MAIN_H);
         SetWindowPos(
             hwnd,
             null_mut(),
             0,
             0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            final_w,
+            final_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
         );
-        round_window(hwnd, width, height, dpi);
+        app.refresh_theme(true);
+        app.sync_tray();
+
         ShowWindow(hwnd, SW_SHOWNORMAL);
-        SetFocus(app.start);
-        SendMessageW(
-            hwnd,
-            WM_CHANGEUISTATE,
-            (UIS_SET | (UISF_HIDEFOCUS << 16)) as usize,
-            0,
-        );
-        let mut msg = zeroed();
+        SetForegroundWindow(hwnd);
+
+        let mut msg: MSG = zeroed();
         loop {
-            let result = GetMessageW(&mut msg, null_mut(), 0, 0);
-            if result <= 0 {
-                if result < 0 {
+            let res = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if res <= 0 {
+                if res < 0 {
                     DestroyWindow(hwnd);
                 }
-                return if result < 0 { Err(()) } else { Ok(()) };
+                return if res < 0 { Err(()) } else { Ok(()) };
             }
-            if msg.message == WM_KEYDOWN && msg.wParam == 0x1b && app.settings_open.get() {
-                app.display(hwnd, false);
-            } else if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
